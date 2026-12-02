@@ -317,6 +317,7 @@ local GameGlobals = (typeof(getrenv) == "function" and getrenv()._G) or _G or {}
 -- 3. STATE & CONFIGURATION NAMESPACES
 -- ===================================================================
 local State = {
+    ModulesReady = false,
     Character = nil,
     Humanoid = nil,
     HRP = nil,
@@ -3656,7 +3657,7 @@ function NavEngine.TryWaypointShortcut(targetPos, myGlideId, forceComplete)
         if activeOrArena then
             return false
         end
-        if not State.IsMovingToRaidPad then
+        if not State.IsMovingToRaidPad and not State.IsBuyingHealthPotions then
             if (type(RaidEngine.IsLaunchingOrFightingBoss) == "function" and RaidEngine.IsLaunchingOrFightingBoss(true)) then
                 return false
             end
@@ -15522,6 +15523,12 @@ function RaidEngine.ExecuteMultiWorldHop(plan)
         return false
     end
 
+    -- Wait until all engines (PotionEngine, TeleportEngine, RuneEngine, AutoSellEngine, VaultEngine) finish initializing!
+    if not State.ModulesReady then
+        RaidEngine.StatusText = "Initializing modules before world hop..."
+        return false
+    end
+
     -- Stage 1 & 2 Pre-Run Prep BEFORE hopping worlds:
     -- Always clean bag (Sell Runes -> Depot Ores -> Sell Ores -> Mob Loot), and if leaving W4 (top-tier shop), restock Health III & Damage II first!
     if type(RaidEngine.RunPreRunIslandMaintenance) == "function" then
@@ -16905,6 +16912,7 @@ end
 --   Stage 2: Strict Potion Restock Gate (Health Potions -> Damage Potions, streaming-aware Town warp)
 -- ===================================================================
 function RaidEngine.RunPreRunIslandMaintenance(forceNow)
+    if not State.ModulesReady then return false end
     if RaidEngine.IsInAbyssLobby() or RaidEngine.IsInActiveRun() or RaidEngine.IsInDungeonRun() then return false end
     if State.IsInRaid or State.IsMovingToRaidPad then return false end
     if ForgeEngine and type(ForgeEngine.IsBlockedFromNpcTravel) == "function" and ForgeEngine.IsBlockedFromNpcTravel() then
@@ -17033,7 +17041,9 @@ function RaidEngine.RunPreRunCombatPotRestock(kind, isAuto, isDungeonMode)
     -- Strictly scoped: Eclipse Temple Dungeon buys its own potions inside Step 9 (Greedy Cey), so skip island potion gate for Dungeon
     if isDungeonMode then return "ok", nil end
     local pe = State.PotionEngine
-    if not pe then return "ok", nil end
+    if not State.ModulesReady or not pe then
+        return "wait", "Initializing PotionEngine..."
+    end
     local isDmg = (kind == "damage")
     if isDmg then
         if not Config.CombatAutoBuyDamagePots then return "ok", nil end
@@ -17100,19 +17110,24 @@ function RaidEngine.RunPreRunCombatPotRestock(kind, isAuto, isDungeonMode)
         RaidEngine[noStandKey] = 0
         return "ok", nil
     elseif reason == "no_stand" or reason == "streaming" then
-        -- Never fail-open on the first StreamingEnabled miss! Retry up to 4 times (warps to Town Hall to stream in Maria's Shop!)
+        -- Never fail-open on StreamingEnabled misses! On Main World Islands (where Maria's shop exists), allow up to 8 retries with Town/Maria streaming.
+        local onMainIsland = TeleportEngine and type(TeleportEngine.IsMainWorldIsland) == "function" and select(1, TeleportEngine.IsMainWorldIsland()) or false
+        local maxNoStand = onMainIsland and 8 or 3
         RaidEngine[noStandKey] = (RaidEngine[noStandKey] or 0) + 1
-        if RaidEngine[noStandKey] < 4 then
-            return "wait", string.format("Waiting for %s shop to stream in (%d/4)...", label, RaidEngine[noStandKey])
+        if RaidEngine[noStandKey] < maxNoStand then
+            return "wait", string.format("Locating %s shop (%d/%d)...", label, RaidEngine[noStandKey], maxNoStand)
         end
         RaidEngine[noStandKey] = 0
         RaidEngine[retryKey] = 0
         return "ok", nil
     elseif reason == "busy" or reason == "settling" or reason == "cooldown" then
         return "wait", "Waiting to restock " .. label .. "..."
-    elseif (RaidEngine[retryKey] or 0) < 4 then
-        RaidEngine[retryKey] = (RaidEngine[retryKey] or 0) + 1
+    elseif reason == "partial" then
+        -- Bought some, still below target stock — keep topping up without burning failure retries
         return "wait", string.format("Topping up %s (%d/%d)...", label, nowOwned, targetStock)
+    elseif (RaidEngine[retryKey] or 0) < 5 then
+        RaidEngine[retryKey] = (RaidEngine[retryKey] or 0) + 1
+        return "wait", string.format("Retrying %s (%d/%d)...", label, nowOwned, targetStock)
     end
     RaidEngine[retryKey] = 0
     RaidEngine[noStandKey] = 0
@@ -17120,6 +17135,9 @@ function RaidEngine.RunPreRunCombatPotRestock(kind, isAuto, isDungeonMode)
 end
 
 function RaidEngine.CreateAndStartParty(mode, tier, activateNow, isAuto)
+    if not State.ModulesReady then
+        return false, "Initializing modules..."
+    end
     mode = RaidEngine.NormalizeMode(mode or Config.RaidMode or "Abyss")
     local isDungeonMode = (mode == "Eclipse Temple")
     local isDifficultyBoss = (mode == "Asura's Incarnate" or mode == "Golem" or mode == "Skeleton King" or mode == "Goblin King")
@@ -20481,36 +20499,21 @@ function RaidEngine.RestockAtDungeonCeyShop(forceRestock, caveMiningOnly)
                     end
                 end
 
-                if State.HRP and (State.HRP.Position - standPos).Magnitude <= 9.6 then
-                    local before = PE.GetOwnedCount(ord.id) or 0
-                    pcall(function() Remotes.Purchase:InvokeServer(ord.id, need) end)
-                    local tWait = os.clock()
-                    while (os.clock() - tWait) < 0.85 and (PE.GetOwnedCount(ord.id) or 0) <= before do
-                        task.wait(0.05)
-                    end
-                    local after = PE.GetOwnedCount(ord.id) or 0
-                    local boughtThis = math.max(0, after - before)
-                    local rem = math.max(0, desiredCap - after)
-                    if rem > 0 and boughtThis < need then
-                        local fails = 0
-                        for _ = 1, math.min(rem, 10) do
-                            if not ScriptRunning or not Config.AutoDungeon then break end
-                            task.wait(fails > 0 and 0.40 or 0.25)
-                            local pre = PE.GetOwnedCount(ord.id) or 0
-                            pcall(function() Remotes.Purchase:InvokeServer(ord.id, 1) end)
-                            local tOne = os.clock()
-                            while (os.clock() - tOne) < 0.50 and (PE.GetOwnedCount(ord.id) or 0) <= pre do
-                                task.wait(0.05)
-                            end
-                            local post = PE.GetOwnedCount(ord.id) or 0
-                            if post > pre then
-                                boughtThis = boughtThis + (post - pre)
-                                fails = 0
-                            else
-                                fails = fails + 1
-                                if fails >= 2 then break end
-                            end
+                if State.HRP and (State.HRP.Position - standPos).Magnitude <= 9.4 then
+                    local boughtThis = 0
+                    if type(PE.InvokeBatchPurchase) == "function" then
+                        local bAdded = PE.InvokeBatchPurchase(ord.id, need, standPos, 9.4, function()
+                            return (not ScriptRunning) or (not Config.AutoDungeon)
+                        end)
+                        boughtThis = bAdded or 0
+                    else
+                        local before = PE.GetOwnedCount(ord.id) or 0
+                        pcall(function() Remotes.Purchase:InvokeServer(ord.id, need) end)
+                        local tWait = os.clock()
+                        while (os.clock() - tWait) < 1.0 and (PE.GetOwnedCount(ord.id) or 0) <= before do
+                            task.wait(0.05)
                         end
+                        boughtThis = math.max(0, (PE.GetOwnedCount(ord.id) or 0) - before)
                     end
                     if boughtThis > 0 then
                         totalBought = totalBought + boughtThis
@@ -25230,7 +25233,7 @@ function PotionEngine.GetOwnedCount(potionId)
     local pd = State.PlayerData or ResolvePlayerData()
     local misc = pd and pd.Data and pd.Data.Inventory and pd.Data.Inventory.Misc
     if type(misc) == "table" then
-        for _, item in ipairs(misc) do
+        for _, item in pairs(misc) do
             if type(item) == "table" and item.Name == potionId then
                 count = count + (tonumber(item.Quantity) or 1)
             end
@@ -25268,9 +25271,9 @@ function PotionEngine.GetSafeStandCFrame(standPos)
             { 0, -1 }, { 1, 0 }, { 0, 1 }, { -1, 0 },
             { 0.707, -0.707 }, { 0.707, 0.707 }, { -0.707, -0.707 }, { -0.707, 0.707 },
         }
-        -- Stay within strict server ProximityPrompt radius (AbyssLobby HealthPotion3 prompt is 4.5 studs!)
+        -- Stay within strict server ProximityPrompt radius (AbyssLobby HealthPotion3 prompt is 4.5 studs, Island Maria stands are ~9.97 studs!)
         local inAbyssStand = (standPos.X < -5000 or standPos.Z < -5000)
-        local radius = inAbyssStand and 3.4 or 4.2
+        local radius = inAbyssStand and 3.4 or 3.8
         for _, d in ipairs(dirs) do
             local cx = standPos.X + d[1] * radius
             local cz = standPos.Z + d[2] * radius
@@ -25387,6 +25390,111 @@ function PotionEngine.RestoreFarmingTool(waitConfirm)
     end
 end
 
+-- Unified Batch Purchase Helper:
+-- 1) Enforces server position settle before invoking so batch qty is never dropped by broadphase lag
+-- 2) Always sends full batch Remotes.Purchase:InvokeServer(id, remNeed) and waits for Replica confirmation
+-- 3) Retries full batch ONCE after re-settling before ever falling back to single-unit buys
+function PotionEngine.InvokeBatchPurchase(itemId, wantQty, standPos, maxBuyDist, abortFn)
+    if not Remotes.Purchase or not itemId then return 0, false, "no_remote" end
+    local qty = math.max(1, math.floor(tonumber(wantQty) or 1))
+    local startOwned = PotionEngine.GetOwnedCount(itemId)
+    local info = PotionEngine.IdToData[itemId]
+    local maxHold = (info and tonumber(info.maxLimit)) or 10
+    local targetOwned = math.min(maxHold, startOwned + qty)
+    local needNow = math.max(0, targetOwned - startOwned)
+    if needNow <= 0 then return 0, true, nil end
+
+    local function waitReplicaIncrease(prevVal, timeoutSec)
+        local t0 = os.clock()
+        while (os.clock() - t0) < (timeoutSec or 1.1) do
+            local cur = PotionEngine.GetOwnedCount(itemId)
+            if cur > prevVal then
+                -- Brief settle window in case Replica updates in quick sequence
+                task.wait(0.08)
+                return PotionEngine.GetOwnedCount(itemId)
+            end
+            task.wait(0.05)
+        end
+        return PotionEngine.GetOwnedCount(itemId)
+    end
+
+    local function isResSuccess(okCall, resVal)
+        return okCall and (resVal == true or (type(resVal) == "table" and resVal.Success == true))
+    end
+
+    -- Brief velocity zero + broadphase settle so the server sees us inside the prompt radius on the VERY FIRST batch call
+    if State.HRP then
+        State.HRP.AssemblyLinearVelocity = Vector3.zero
+        State.HRP.AssemblyAngularVelocity = Vector3.zero
+    end
+    task.wait(0.18)
+
+    -- Attempt 1: Full batch purchase
+    local okBuy, res = pcall(function() return Remotes.Purchase:InvokeServer(itemId, needNow) end)
+    local curOwned = waitReplicaIncrease(startOwned, isResSuccess(okBuy, res) and 1.25 or 0.75)
+    local rem = math.max(0, targetOwned - curOwned)
+
+    -- Attempt 2: If 0 credited (physics still settling or transient reject), nudge strictly inside prompt radius and retry FULL batch once!
+    if rem > 0 and curOwned == startOwned and not (abortFn and abortFn()) then
+        if standPos and State.HRP then
+            local limitD = math.min(7.2, tonumber(maxBuyDist) or 8.5)
+            if (State.HRP.Position - standPos).Magnitude > limitD then
+                local closeCF = PotionEngine.GetSafeStandCFrame(standPos)
+                if closeCF and NavEngine and NavEngine.SafeTeleport then
+                    NavEngine.SafeTeleport(closeCF)
+                end
+            end
+            State.HRP.AssemblyLinearVelocity = Vector3.zero
+            State.HRP.AssemblyAngularVelocity = Vector3.zero
+        end
+        task.wait(0.30)
+        if not (abortFn and abortFn()) then
+            local okBuy2, res2 = pcall(function() return Remotes.Purchase:InvokeServer(itemId, rem) end)
+            okBuy, res = okBuy2, res2
+            curOwned = waitReplicaIncrease(startOwned, isResSuccess(okBuy2, res2) and 1.25 or 0.75)
+            rem = math.max(0, targetOwned - curOwned)
+        end
+    end
+
+    -- Attempt 3+: Only if server credited partial or rejected batch > 1, try remaining batch once more if partial > 1 else single-unit fallback
+    if rem > 0 and not (abortFn and abortFn()) then
+        local batchRejected = (curOwned == startOwned) or ((curOwned - startOwned) == 1 and needNow > 1)
+        local consecFail = 0
+        for _ = 1, rem + 3 do
+            if not ScriptRunning or (abortFn and abortFn()) then break end
+            curOwned = PotionEngine.GetOwnedCount(itemId)
+            rem = math.max(0, targetOwned - curOwned)
+            if rem <= 0 then break end
+            task.wait(consecFail > 0 and 0.45 or 0.28)
+            if not ScriptRunning or (abortFn and abortFn()) then break end
+            local pre = PotionEngine.GetOwnedCount(itemId)
+            local stepQty = batchRejected and 1 or rem
+            local okStep, resStep = pcall(function() return Remotes.Purchase:InvokeServer(itemId, stepQty) end)
+            local post = waitReplicaIncrease(pre, isResSuccess(okStep, resStep) and 0.85 or 0.45)
+            if post > pre then
+                consecFail = 0
+                okBuy, res = true, resStep
+                if stepQty > 1 and (post - pre) == 1 then
+                    batchRejected = true
+                end
+            else
+                res = resStep
+                if stepQty > 1 then
+                    batchRejected = true
+                else
+                    consecFail = consecFail + 1
+                    if consecFail >= 3 then break end
+                end
+            end
+        end
+    end
+
+    local finalOwned = PotionEngine.GetOwnedCount(itemId)
+    local actualAdded = math.max(0, finalOwned - startOwned)
+    local anyOk = (actualAdded > 0) or isResSuccess(okBuy, res)
+    return actualAdded, anyOk, res
+end
+
 function PotionEngine.BuyNeededAtShop(forceNow, stayAtStand)
     if not State.HRP or not State.Humanoid or State.Humanoid.Health <= 0 then return 0 end
     if not Remotes.Purchase then return 0 end
@@ -25447,7 +25555,10 @@ function PotionEngine.BuyNeededAtShop(forceNow, stayAtStand)
         local stand, approachCF = PotionEngine.FindShopStand(order.id)
         if stand and approachCF then
             local standPos = stand:IsA("Model") and stand:GetPivot().Position or stand.Position
-            if (State.HRP.Position - standPos).Magnitude > 11 then
+            local pp = stand:FindFirstChildWhichIsA("ProximityPrompt", true)
+            local maxBuyDist = math.clamp(tonumber(pp and pp.MaxActivationDistance) or 8.5, 4.0, 9.2)
+            local approachLim = math.min(6.8, maxBuyDist - 0.6)
+            if (State.HRP.Position - standPos).Magnitude > approachLim then
                 PotionEngine.SetStatus("Buying " .. order.info.name .. " x" .. order.qty, "Gliding to potion stand...")
                 NavEngine.GlideTo(approachCF, Config.GlideSpeed or 55, true)
                 if NavEngine and not Config.Noclip then
@@ -25457,56 +25568,24 @@ function PotionEngine.BuyNeededAtShop(forceNow, stayAtStand)
                     State.HRP.AssemblyLinearVelocity = Vector3.zero
                     State.HRP.AssemblyAngularVelocity = Vector3.zero
                 end
-                task.wait(0.1)
+                task.wait(0.12)
             end
-            -- If a shop roof or wall blocked final descent (e.g., Maria's Potion Shop roof at Y~34), settle cleanly above floor at counter level
+            -- If a shop roof or wall blocked final descent (e.g., Maria's Potion Shop roof at Y~34), settle cleanly strictly inside server prompt radius
             if State.HRP then
                 local remStandDist = (State.HRP.Position - standPos).Magnitude
-                if remStandDist > 11 and remStandDist <= 35 then
+                if remStandDist > approachLim and remStandDist <= 38 then
                     if NavEngine and not Config.Noclip then
                         pcall(NavEngine.RestoreCharacterPhysics)
                     end
                     NavEngine.SafeTeleport(approachCF)
+                    task.wait(0.12)
                 end
             end
-            if State.HRP and (State.HRP.Position - standPos).Magnitude <= 14 then
-                local beforeCnt = PotionEngine.GetOwnedCount(order.id)
-                local wantCnt = beforeCnt + order.qty
-                local okBuy, res = pcall(function()
-                    return Remotes.Purchase:InvokeServer(order.id, order.qty)
+            if State.HRP and (State.HRP.Position - standPos).Magnitude <= (maxBuyDist + 0.3) then
+                local actualAdded, okBuy, res = PotionEngine.InvokeBatchPurchase(order.id, order.qty, standPos, maxBuyDist, function()
+                    return (not ScriptRunning) or (not Config.AutoBuyPotions and not forceNow)
                 end)
-                local tWait = os.clock()
-                while (os.clock() - tWait) < 0.85 and PotionEngine.GetOwnedCount(order.id) <= beforeCnt do
-                    task.wait(0.05)
-                end
-                local curCnt = PotionEngine.GetOwnedCount(order.id)
-                local remNeed = math.max(0, wantCnt - curCnt)
-                if remNeed > 0 then
-                    -- Server either rejected batch or only credited 1 per call: top up remaining with cooldown-safe pacing
-                    local consecFail = 0
-                    for _ = 1, remNeed + 3 do
-                        if not ScriptRunning or (not Config.AutoBuyPotions and not forceNow) then break end
-                        curCnt = PotionEngine.GetOwnedCount(order.id)
-                        remNeed = math.max(0, wantCnt - curCnt)
-                        if remNeed <= 0 then break end
-                        task.wait(consecFail > 0 and 0.45 or 0.30)
-                        local preOne = curCnt
-                        local okOne, resOne = pcall(function() return Remotes.Purchase:InvokeServer(order.id, 1) end)
-                        local tOne = os.clock()
-                        while (os.clock() - tOne) < 0.40 and PotionEngine.GetOwnedCount(order.id) <= preOne do
-                            task.wait(0.05)
-                        end
-                        if PotionEngine.GetOwnedCount(order.id) > preOne or (okOne and (resOne == true or (type(resOne) == "table" and resOne.Success))) then
-                            consecFail = 0
-                        else
-                            res = resOne
-                            consecFail = consecFail + 1
-                            if consecFail >= 3 then break end
-                        end
-                    end
-                end
-                local actualAdded = math.max(0, PotionEngine.GetOwnedCount(order.id) - beforeCnt)
-                if actualAdded > 0 or (okBuy and (res == true or (type(res) == "table" and res.Success))) then
+                if actualAdded > 0 or okBuy then
                     local credited = actualAdded > 0 and actualAdded or order.qty
                     boughtTotal = boughtTotal + credited
                     PotionEngine.SetStatus(
@@ -25515,7 +25594,7 @@ function PotionEngine.BuyNeededAtShop(forceNow, stayAtStand)
                     )
                 else
                     PotionEngine.LastBuyFailAt[order.id] = os.clock() + 15.0
-                    local reason = okBuy and (type(res) == "table" and res.WarnMessage or tostring(res)) or tostring(res)
+                    local reason = (type(res) == "table" and res.WarnMessage) or tostring(res)
                     PotionEngine.SetStatus("Buy Failed: " .. order.info.name, reason or "Rejected")
                 end
             else
@@ -26333,29 +26412,48 @@ function PotionEngine.EnsureCombatPotionFamilyStock(opts)
 
     local topTierId, topTierStand, topTierInfo, blockedByCooldown = scanTopTierStand()
     -- StreamingEnabled resilience: if on a World Island (outside Abyss Lobby) and Maria's shop stands haven't streamed in yet,
-    -- warp to Town Hall / Village to stream them in and re-scan BEFORE ever returning "no_stand"!
+    -- warp to Town Hall / Village AND WAIT FOR WAYPOINT SETTLEMENT + stand streaming (and glide to Maria if needed) BEFORE ever returning "no_stand"!
     if not topTierId and not blockedByCooldown and not (RaidEngine and RaidEngine.IsInAbyssLobby())
         and TeleportEngine and type(TeleportEngine.IsMainWorldIsland) == "function" and TeleportEngine.IsMainWorldIsland() then
         local wpFolder = workspace:FindFirstChild("Waypoints")
         if wpFolder and type(TeleportEngine.IsWaypointUnlocked) == "function" and type(TeleportEngine.TeleportToWaypoint) == "function" then
-            for _, townWp in ipairs({ "Town Hall", "Village" }) do
+            for _, townWp in ipairs({ "Town Hall", "Village", "Forger's Village", "Forgers Village" }) do
                 local wpInst = wpFolder:FindFirstChild(townWp)
                 if wpInst and TeleportEngine.IsWaypointUnlocked(townWp) then
                     local wpCF = TeleportEngine.GetInstanceCFrame and TeleportEngine.GetInstanceCFrame(wpInst)
                     if wpCF and State.HRP and (State.HRP.Position - wpCF.Position).Magnitude > 110 then
                         PotionEngine.SetStatus("Locating " .. label, "Warping to " .. townWp .. " to load Potion Shop...")
                         pcall(TeleportEngine.TeleportToWaypoint, townWp, true)
-                        task.wait(0.65)
-                    else
-                        task.wait(0.55)
+                        if type(TeleportEngine.WaitForWaypointSettlement) == "function" then
+                            pcall(TeleportEngine.WaitForWaypointSettlement, 4.5)
+                        else
+                            task.wait(2.5)
+                        end
                     end
                     break
                 end
             end
-        else
-            task.wait(0.55)
         end
-        topTierId, topTierStand, topTierInfo, blockedByCooldown = scanTopTierStand()
+        local streamWaitUntil = os.clock() + 2.5
+        while os.clock() < streamWaitUntil and ScriptRunning do
+            topTierId, topTierStand, topTierInfo, blockedByCooldown = scanTopTierStand()
+            if topTierId or blockedByCooldown then break end
+            task.wait(0.2)
+        end
+        -- Fallback: if Maria NPC is loaded in Proximity while individual potion bottles haven't streamed yet, glide toward Maria to stream them in
+        if not topTierId and not blockedByCooldown and State.HRP then
+            local prox = workspace:FindFirstChild("Proximity")
+            local maria = prox and prox:FindFirstChild("Maria")
+            if maria then
+                local mPos = maria:IsA("Model") and maria:GetPivot().Position or maria.Position
+                if (State.HRP.Position - mPos).Magnitude > 25 and (State.HRP.Position - mPos).Magnitude <= 2200 then
+                    PotionEngine.SetStatus("Locating " .. label, "Gliding to Maria's Potion Shop...")
+                    NavEngine.GlideTo(CFrame.new(mPos + Vector3.new(0, 2.0, 6.0), mPos), Config.GlideSpeed or 55, true)
+                    task.wait(0.45)
+                    topTierId, topTierStand, topTierInfo, blockedByCooldown = scanTopTierStand()
+                end
+            end
+        end
     end
     if not topTierId then
         if blockedByCooldown then return 0, "cooldown" end
@@ -26470,74 +26568,21 @@ function PotionEngine.EnsureCombatPotionFamilyStock(opts)
         end
         if State.HRP then
             local remDist = (State.HRP.Position - standPos).Magnitude
-            if remDist > math.min(7.5, maxBuyDist) and remDist <= 38 then
+            if remDist > math.min(6.8, maxBuyDist - 0.5) and remDist <= 38 then
                 if NavEngine and not Config.Noclip then
                     pcall(NavEngine.RestoreCharacterPhysics)
                 end
                 NavEngine.SafeTeleport(approachCF)
-                task.wait(0.12)
+                task.wait(0.15)
             end
         end
-        if State.HRP and (State.HRP.Position - standPos).Magnitude <= 14
+        if State.HRP and (State.HRP.Position - standPos).Magnitude <= (maxBuyDist + 0.3)
             and not (RaidEngine and (RaidEngine.IsInActiveRun() or RaidEngine.GetActiveBossArena() ~= nil or (RaidEngine.IsNearActiveBossMob and RaidEngine.IsNearActiveBossMob(450)))) then
-            local startTierOwned = PotionEngine.GetOwnedCount(bestId)
-            local maxHold = tonumber(bestInfo.maxLimit) or 10
-            local targetTierOwned = math.min(maxHold, startTierOwned + qty)
-
-            local function waitTierIncrement(prevVal, timeoutSec)
-                local t0 = os.clock()
-                while (os.clock() - t0) < (timeoutSec or 0.45) do
-                    local cur = PotionEngine.GetOwnedCount(bestId)
-                    if cur > prevVal then return cur end
-                    task.wait(0.05)
-                end
-                return PotionEngine.GetOwnedCount(bestId)
-            end
-
-            local okBuy, res = pcall(function() return Remotes.Purchase:InvokeServer(bestId, qty) end)
-            local curTierOwned = waitTierIncrement(startTierOwned, 0.85)
-
-            local remainingToBuy = math.max(0, targetTierOwned - curTierOwned)
-            if remainingToBuy > 0 then
-                local consecFail = 0
-                for _ = 1, remainingToBuy + 4 do
-                    if not ScriptRunning then break end
-                    if RaidEngine and (RaidEngine.IsInActiveRun() or RaidEngine.GetActiveBossArena() ~= nil or os.clock() < (RaidEngine.ArenaLoadingUntil or 0)) then
-                        break
-                    end
-                    curTierOwned = PotionEngine.GetOwnedCount(bestId)
-                    remainingToBuy = math.max(0, targetTierOwned - curTierOwned)
-                    if remainingToBuy <= 0 then break end
-
-                    task.wait(consecFail > 0 and 0.50 or 0.30)
-
-                    local preOwned = PotionEngine.GetOwnedCount(bestId)
-                    local reqQty = (consecFail == 0 and curTierOwned == startTierOwned and remainingToBuy > 1) and remainingToBuy or 1
-                    local okStep, resStep = pcall(function() return Remotes.Purchase:InvokeServer(bestId, reqQty) end)
-                    local postOwned = waitTierIncrement(preOwned, 0.45)
-                    if postOwned > preOwned then
-                        consecFail = 0
-                        okBuy = true
-                        res = resStep
-                    elseif okStep and (resStep == true or (type(resStep) == "table" and resStep.Success)) then
-                        task.wait(0.25)
-                        if PotionEngine.GetOwnedCount(bestId) > preOwned then
-                            consecFail = 0
-                        else
-                            consecFail = consecFail + 1
-                            if consecFail >= 3 then break end
-                        end
-                    else
-                        res = resStep
-                        consecFail = consecFail + 1
-                        if consecFail >= 3 then break end
-                    end
-                end
-            end
-
+            local actualBought, okBuy, res = PotionEngine.InvokeBatchPurchase(bestId, qty, standPos, maxBuyDist, function()
+                return (not ScriptRunning) or (RaidEngine and (RaidEngine.IsInActiveRun() or RaidEngine.GetActiveBossArena() ~= nil or os.clock() < (RaidEngine.ArenaLoadingUntil or 0)))
+            end)
             local finalTierOwned = PotionEngine.GetOwnedCount(bestId)
-            local actualBought = math.max(0, finalTierOwned - startTierOwned)
-            if actualBought > 0 or (okBuy and (res == true or (type(res) == "table" and res.Success))) then
+            if actualBought > 0 or okBuy then
                 bought = actualBought > 0 and actualBought or qty
                 buyReason = (finalTierOwned >= topDesiredStock) and "ok" or "partial"
                 PotionEngine.SetStatus("Restocked " .. bestInfo.name .. " x" .. bought, "Owned " .. bestInfo.name .. ": " .. tostring(finalTierOwned))
@@ -27322,7 +27367,7 @@ function TeleportEngine.TeleportToWaypoint(wpName, noGlideFallback, allowInBossA
                 or (type(RaidEngine.IsNearActiveBossMob) == "function" and RaidEngine.IsNearActiveBossMob(550))
                 or nowTp < (RaidEngine.ArenaLoadingUntil or 0)
                 or (RaidEngine.LastPartyActivateAt and (nowTp - RaidEngine.LastPartyActivateAt) < 22.0)
-                or (not State.IsMovingToRaidPad and type(RaidEngine.IsLaunchingOrFightingBoss) == "function" and RaidEngine.IsLaunchingOrFightingBoss(false)) then
+                or (not State.IsMovingToRaidPad and not State.IsBuyingHealthPotions and type(RaidEngine.IsLaunchingOrFightingBoss) == "function" and RaidEngine.IsLaunchingOrFightingBoss(false)) then
                 blockedByCombatZone = true
             end
         end
@@ -38295,6 +38340,7 @@ _G.__TheForge_Cleanup = function()
     _G.__TheForge_RaidEngine = nil
 end
 
+State.ModulesReady = true
 _G.__TheForge_Config = Config
 _G.__TheForge_State = State
 _G.__TheForge_RaidEngine = RaidEngine
