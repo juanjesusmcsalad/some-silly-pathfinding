@@ -429,7 +429,8 @@ local Config = {
     WeaponHuntRefundDuds = true,
     WeaponHuntReserveOres = true,
     WeaponHuntStopOnCraft = true, -- Stop forging immediately once the Target Sword / Weapon is crafted (OFF = keep target & keep rolling)
-    AutoRecycleAccessories = false, -- Automatically recycles unequipped, non-favorited accessories matching selected Sets & Slots into Eclipse Stones
+    AutoRecycleAccessories = false, -- Automatically recycles or sells unequipped, non-favorited accessories matching selected Sets & Slots
+    AccessoryActionMode = "Recycle (Eclipse Stones)", -- "Recycle (Eclipse Stones)" | "Sell (Gold)"
     AccessoryRecycleSets = { "Iron", "Silver", "Sapphire" }, -- Multi-select sets: Iron, Silver, Sapphire, Dawn, Dusk, Eclipse
     AccessoryRecycleSlots = { "Necklace", "Earring", "Ring", "Belt" }, -- Multi-select slots to include
     AccessoryKeepUpgraded = true, -- Protect upgraded accessories (+1 or higher)
@@ -505,6 +506,9 @@ local Config = {
     AutoWeaponSkillB = true, -- Cast Weapon Skill Slot B (X)
     AutoWeaponSkillOnlyCombat = true, -- Only cast skills while actively fighting a target in Mob Farm / Raid / Abyss / Dungeon
     AutoWeaponSkillChargeRatio = 1.0, -- Charge hold ratio (0.25-1.0) for charge skills (Lightning Flash, Excalibur)
+    AutoWeaponSkillEwalkeriteBurst = false, -- Ewalkerite Trait Mode: reads live Character PatienceSince/PatiencePer and holds ALL skills until +140% MAX, then fires a 100% max-charge burst
+    AutoWeaponSkillBurstOrder = "Slot A -> Slot B", -- "Slot A -> Slot B" | "Slot B -> Slot A" | "Slot A Only" | "Slot B Only"
+    AutoWeaponSkillBurstMinMobHpPct = 0, -- Min target HP% required before unleashing burst (0 = any alive target)
     AutoClaimMastery = false, -- Automatically claims unlocked Weapon Mastery milestones (Rank 30/50/70/100)
     AutoUseMasteryDouble = false, -- Automatically uses 2x Mastery Double Scroll during active combat/raids/dungeons
 
@@ -606,6 +610,14 @@ local Config = {
     RaidBackupKillSwitch = true, -- AFK Backup Kill Switch: forces close-range distance override when an NPC takes 0 damage for timeout
     RaidBackupKillTimeout = 10, -- Seconds with 0 damage (or undetected remaining enemy) before activating Backup Kill Switch
     RaidBackupCloseDistance = 2.0, -- Close-range distance override (studs) used when Backup Kill Switch is active
+
+    -- Tower of Hell Raid Shop (Auto Free Refresh & Auto Buy)
+    AutoRaidShop = false, -- Automatically spends banked Free Refreshes (1 per 10 Tier 6+ clears, cap 2 = 20 clears) and buys selected items on every refresh
+    AutoRaidShopTrigger = "At 2 Free Refreshes (20 Clears)", -- "At 2 Free Refreshes (20 Clears)" | "At 1 Free Refresh (10 Clears)"
+    AutoRaidShopCards = { "Fichilliumorite", "Vooite", "Frost Star", "Kitsunite", "Bizzarite", "Tetrinite" }, -- Weekly Silver & Gold card ores to auto-buy
+    AutoRaidShopSupplies = {}, -- Weekly supplies to auto-buy (Weapon Mold, Armor Mold, Golem Snack, Raid Ticket, Potions, Resurrection Stone, Spins)
+    AutoRaidShopBuyRecipes = false, -- Automatically buys unowned Gloomwarden Armor Recipes (250 Gold Shards each)
+    AutoRaidShopReturnFromTower = false, -- If inside Tower of Hell when refreshes cap and remote requires Island 4, returns to Island 4 to spend them
 
     -- Auto Quests (QuestBoard Daily/Weekly/Monthly + Sensei Moro + NPC Dailies)
     AutoClaimQuestBoard = false, -- Automatically claims completed Daily/Weekly/Monthly QuestBoard quests & milestone chests
@@ -1633,6 +1645,7 @@ local function ResolveRemotes()
     Remotes.EnhanceEquipment = getRemote("EnhanceService", "RF", "EnhanceEquipment")
     Remotes.EnhanceSealFailStack = getRemote("EnhanceService", "RF", "SealFailStack")
     Remotes.AccessoryRecycle = getRemote("AccessoryService", "RF", "Recycle")
+    Remotes.AccessorySell = getRemote("AccessoryService", "RF", "Sell")
 
     -- Abyss, Party & Raid Remotes
     Remotes.AbyssEnter = getRemote("AbyssService", "RF", "Enter")
@@ -1659,6 +1672,10 @@ local function ResolveRemotes()
     Remotes.RaidRestarted = getRemote("RaidService", "RE", "RaidRestarted")
     Remotes.RaidCurrentWave = getRemote("RaidService", "RE", "CurrentWave")
     Remotes.RaidEnemiesLeft = getRemote("RaidService", "RE", "EnemiesLeft")
+    Remotes.RaidShopReveal = getRemote("RaidShopService", "RF", "Reveal")
+    Remotes.RaidShopBuy = getRemote("RaidShopService", "RF", "Buy")
+    Remotes.RaidShopReroll = getRemote("RaidShopService", "RF", "Reroll")
+    Remotes.RaidShopBuyRecipe = getRemote("RaidShopService", "RF", "BuyRecipe")
     Remotes.CometSpawned = getRemote("CometRockService", "RE", "CometSpawned")
     Remotes.CometChanged = getRemote("CometRockService", "RE", "CometChanged")
     Remotes.CometRemoved = getRemote("CometRockService", "RE", "CometRemoved")
@@ -1830,6 +1847,12 @@ local function UpdateCharacter(char)
                 end
                 if State.PotionEngine then
                     State.PotionEngine.DrinkSkyAnchorCF = nil
+                end
+                if SkillEngine then
+                    SkillEngine.BurstActive = false
+                    SkillEngine.CastingSlot = nil
+                    SkillEngine.CastingUntil = 0
+                    SkillEngine.BurstPhaseText = nil
                 end
                 if MiningEngine then
                     MiningEngine.ActiveSunkenCF = nil
@@ -2164,7 +2187,8 @@ function NavEngine.GetSafeGroundCFrame(targetInstance, preferredDistance)
                 local objDir = primary.CFrame:VectorToObjectSpace(flatDir)
                 local dx = math.abs(objDir.X) > 0.001 and (halfX / math.abs(objDir.X)) or 999
                 local dz = math.abs(objDir.Z) > 0.001 and (halfZ / math.abs(objDir.Z)) or 999
-                local faceRadius = math.min(dx, dz)
+                -- Cap corner diagonal against real rock radius (boulders are rounded, not sharp boxes — prevents standing 16-20 studs out at 45° corners!)
+                local faceRadius = math.min(dx, dz, math.max(halfX, halfZ) * 1.05)
                 local horizOffset = faceRadius + clearance
 
                 local candX = targetPos.X + flatDir.X * horizOffset
@@ -2333,10 +2357,12 @@ function NavEngine.GetMultiRockCFrame(rock1, rock2, mode)
         for _, off in ipairs(offsets) do
             local cx = midX + perp.X * off
             local cz = midZ + perp.Z * off
-            local dSurf1 = math.max(0, Vector3.new(pos1.X - cx, 0, pos1.Z - cz).Magnitude - r1)
-            local dSurf2 = math.max(0, Vector3.new(pos2.X - cx, 0, pos2.Z - cz).Magnitude - r2)
-            -- Both facing rock surfaces must sit inside frontal Pickaxe cleave reach (<= 6.8 studs for large 15x16 boulders)
-            if dSurf1 <= 6.8 and dSurf2 <= 6.8 then
+            local dCenter1 = Vector3.new(pos1.X - cx, 0, pos1.Z - cz).Magnitude
+            local dCenter2 = Vector3.new(pos2.X - cx, 0, pos2.Z - cz).Magnitude
+            local dSurf1 = math.max(0, dCenter1 - r1)
+            local dSurf2 = math.max(0, dCenter2 - r2)
+            -- Both facing rock surfaces must sit tightly inside frontal Pickaxe cleave reach (<= 5.5 studs surface & inside canMine reach!)
+            if dSurf1 <= 5.5 and dSurf2 <= 5.5 and dCenter1 <= (r1 + 6.5) and dCenter2 <= (r2 + 6.5) then
                 local floorHit = NavEngine.RaycastSolidFloor(Vector3.new(cx, rayStartY, cz), Vector3.new(0, -40, 0))
                 if floorHit and floorHit.Position and math.abs(floorHit.Position.Y - minBottomY) <= 5.5 then
                     local cy = floorHit.Position.Y + standOff + 0.15
@@ -2533,12 +2559,16 @@ function NavEngine.TouchSolidGroundBriefly(dwellSec)
     local startHrp = State.HRP
     local curPos = startHrp.Position
     local floorHit = NavEngine.RaycastSolidFloor(curPos + Vector3.new(0, 2.0, 0), Vector3.new(0, -160.0, 0))
-    if not floorHit or not floorHit.Position then
+    local standOff = (NavEngine.GetCharacterStandOffset and NavEngine.GetCharacterStandOffset()) or 3.1
+    local groundPos = nil
+    if floorHit and floorHit.Position then
+        groundPos = Vector3.new(curPos.X, floorHit.Position.Y + standOff, curPos.Z)
+    elseif NavEngine.GetRaidRoomSafeFloorPos then
+        groundPos = NavEngine.GetRaidRoomSafeFloorPos(curPos)
+    end
+    if not groundPos then
         return false
     end
-
-    local standOff = (NavEngine.GetCharacterStandOffset and NavEngine.GetCharacterStandOffset()) or 3.1
-    local groundPos = Vector3.new(curPos.X, floorHit.Position.Y + standOff, curPos.Z)
     if NavEngine.ClampPosToBossArena then
         groundPos = NavEngine.ClampPosToBossArena(groundPos, false)
     end
@@ -2767,6 +2797,108 @@ function NavEngine.PreventBossArenaVoidFall()
     return false
 end
 
+-- Finds a verified solid floor position inside the active/closest workspace.RaidLevels room (Tower Of Hell / Abyss)
+function NavEngine.GetRaidRoomSafeFloorPos(refPos)
+    local rl = workspace:FindFirstChild("RaidLevels")
+    if not rl then return nil, nil end
+    local pos = refPos or (State.HRP and State.HRP.Position)
+    if not pos then return nil, nil end
+    local standOff = (NavEngine.GetCharacterStandOffset and NavEngine.GetCharacterStandOffset()) or 3.1
+    local bestRoom, bestDist, bestCF, bestSz = nil, 1200, nil, nil
+    for _, rm in ipairs(rl:GetChildren()) do
+        if rm:IsA("Model") or rm:IsA("Folder") then
+            local okBox, cf, sz = pcall(function() return rm:GetBoundingBox() end)
+            if okBox and cf then
+                local d = Vector3.new(cf.Position.X - pos.X, 0, cf.Position.Z - pos.Z).Magnitude
+                if d < bestDist then
+                    bestDist = d
+                    bestRoom = rm
+                    bestCF = cf
+                    bestSz = sz
+                end
+            end
+        end
+    end
+    if not bestRoom then return nil, nil end
+
+    -- Prefer the room's explicit PlayerSpawn / SpawnLocation marker
+    local sp = bestRoom:FindFirstChild("PlayerSpawn", true)
+        or bestRoom:FindFirstChild("PlayerSpawnLocation", true)
+        or bestRoom:FindFirstChild("SpawnLocation", true)
+    if sp then
+        local spPos = sp:IsA("BasePart") and sp.Position or (sp:IsA("Model") and sp:GetPivot().Position or nil)
+        if spPos then
+            local hit = NavEngine.RaycastSolidFloor(spPos + Vector3.new(0, 12, 0), Vector3.new(0, -40, 0))
+            if hit and hit.Position then
+                return Vector3.new(spPos.X, hit.Position.Y + standOff + 0.4, spPos.Z), bestRoom
+            end
+            return spPos + Vector3.new(0, standOff + 0.5, 0), bestRoom
+        end
+    end
+
+    -- Fallback: raycast down through the room's horizontal center to find the solid arena floor
+    if bestCF and bestSz then
+        local probeTopY = bestCF.Position.Y + math.min(bestSz.Y * 0.45, 80)
+        local hit = NavEngine.RaycastSolidFloor(Vector3.new(bestCF.Position.X, probeTopY, bestCF.Position.Z), Vector3.new(0, -(bestSz.Y + 120), 0))
+        if hit and hit.Position then
+            return Vector3.new(bestCF.Position.X, hit.Position.Y + standOff + 0.4, bestCF.Position.Z), bestRoom
+        end
+    end
+    return nil, bestRoom
+end
+
+-- Void-fall safety net for Tower Of Hell / Abyss (workspace.RaidLevels): catches any accidental drop below the room floor before FallenPartsDestroyHeight kills the player!
+function NavEngine.PreventRaidVoidFall()
+    if not ScriptRunning or not State.HRP or not State.Humanoid or State.Humanoid.Health <= 0 then return false end
+    local rl = workspace:FindFirstChild("RaidLevels")
+    if not rl then return false end
+    if (RaidEngine and RaidEngine.SkyAnchorCF ~= nil) or (State.PotionEngine and State.PotionEngine.DrinkSkyAnchorCF ~= nil) then
+        return false
+    end
+    local isIntentionalUnder = NavEngine.IsUnderCombatMode(Config.MobFarmPositionMode)
+        and (Config.AutoMobFarm or Config.AutoRaid or Config.AutoDungeon)
+        and CombatEngine and CombatEngine.ActiveStanceCF ~= nil and CombatEngine.HoverLockActive == true
+    if isIntentionalUnder then return false end
+
+    local pos = State.HRP.Position
+    local velY = State.HRP.AssemblyLinearVelocity and State.HRP.AssemblyLinearVelocity.Y or 0
+    local voidDangerY = (workspace.FallenPartsDestroyHeight or -500) + 145
+    local isFastFalling = velY < -42
+    local belowHit = NavEngine.RaycastSolidFloor(pos + Vector3.new(0, 1.5, 0), Vector3.new(0, -65, 0))
+    if belowHit and pos.Y > voidDangerY then
+        return false
+    end
+
+    -- Check whether solid room floor is ABOVE us (we slipped beneath the floor) or we're plummeting over the void
+    local aboveHit = NavEngine.RaycastSolidFloor(Vector3.new(pos.X, pos.Y + 130, pos.Z), Vector3.new(0, -140, 0))
+    local fellBeneathFloor = (belowHit == nil) and (aboveHit ~= nil) and (aboveHit.Position.Y > pos.Y + 2.0)
+    local plummetingVoid = (belowHit == nil) and (pos.Y <= voidDangerY or isFastFalling)
+    if not fellBeneathFloor and not plummetingVoid then
+        return false
+    end
+
+    local standOff = (NavEngine.GetCharacterStandOffset and NavEngine.GetCharacterStandOffset()) or 3.1
+    local recoverPos = nil
+    if aboveHit and aboveHit.Position then
+        recoverPos = Vector3.new(pos.X, aboveHit.Position.Y + standOff + 0.5, pos.Z)
+    else
+        recoverPos = select(1, NavEngine.GetRaidRoomSafeFloorPos(pos))
+    end
+    if not recoverPos then return false end
+
+    if CombatEngine then
+        CombatEngine.ActiveStanceCF = nil
+        CombatEngine.ActiveStanceMob = nil
+        CombatEngine.LastStanceWritePos = nil
+    end
+    NavEngine.RestoreCharacterPhysics()
+    if State.HRP.Anchored then State.HRP.Anchored = false end
+    State.HRP.CFrame = CFrame.new(recoverPos) * State.HRP.CFrame.Rotation
+    State.HRP.AssemblyLinearVelocity = Vector3.zero
+    State.HRP.AssemblyAngularVelocity = Vector3.zero
+    return true
+end
+
 -- Computes target CFrame for Auto Farm Mobs ("Behind Enemy (Legit)", "Above Enemy (AC Risk)", or "Under Map (AC Risk)")
 function NavEngine.GetMobFarmCFrame(mob, mode)
     mode = mode or Config.MobFarmPositionMode or "Behind Enemy (Legit)"
@@ -2949,18 +3081,30 @@ function NavEngine.GetMobFarmCFrame(mob, mode)
 end
 
 -- Lifts the character back onto solid ground if currently positioned beneath a floor (e.g. exiting Under Map stance)
-function NavEngine.SurfaceIfUnderground()
+function NavEngine.SurfaceIfUnderground(maxSearchUp)
     if not State.HRP then return end
     local pos = State.HRP.Position
     local belowHit = NavEngine.RaycastSolidFloor(pos + Vector3.new(0, 0.5, 0), Vector3.new(0, -18, 0))
     if belowHit then return end
-    local topHit = NavEngine.RaycastSolidFloor(Vector3.new(pos.X, pos.Y + 26, pos.Z), Vector3.new(0, -28, 0))
+    local searchUp = math.clamp(tonumber(maxSearchUp) or 120, 26, 220)
+    local topHit = NavEngine.RaycastSolidFloor(Vector3.new(pos.X, pos.Y + searchUp, pos.Z), Vector3.new(0, -(searchUp + 6), 0))
     if topHit and topHit.Position and topHit.Position.Y > pos.Y - 1.0 then
         NavEngine.RestoreCharacterPhysics()
         if State.HRP.Anchored then State.HRP.Anchored = false end
         State.HRP.CFrame = CFrame.new(pos.X, topHit.Position.Y + NavEngine.GetCharacterStandOffset() + 0.4, pos.Z)
         State.HRP.AssemblyLinearVelocity = Vector3.zero
         State.HRP.AssemblyAngularVelocity = Vector3.zero
+        return
+    end
+    if workspace:FindFirstChild("RaidLevels") ~= nil and NavEngine.GetRaidRoomSafeFloorPos then
+        local safeFloor = select(1, NavEngine.GetRaidRoomSafeFloorPos(pos))
+        if safeFloor then
+            NavEngine.RestoreCharacterPhysics()
+            if State.HRP.Anchored then State.HRP.Anchored = false end
+            State.HRP.CFrame = CFrame.new(safeFloor)
+            State.HRP.AssemblyLinearVelocity = Vector3.zero
+            State.HRP.AssemblyAngularVelocity = Vector3.zero
+        end
     end
 end
 
@@ -3433,10 +3577,10 @@ function NavEngine.DirectGlideTo(targetCFrame, speed, forceComplete, sharedGlide
         if State.IsMovingToRaidPad and not (Config.AutoRaid and Config.RaidAutoCreateStart) and not (Config.AutoDungeon and Config.DungeonAutoEnterLobby ~= false) then
             return finishGlide(false)
         end
-        if State.IsEnhancing and not Config.AutoEnhanceWeapon and not (EnhanceEngine and EnhanceEngine.IsEnhancing) then
+        if State.IsEnhancing and not Config.AutoEnhanceWeapon and not (State.EnhanceEngine and State.EnhanceEngine.IsEnhancing) then
             return finishGlide(false)
         end
-        if State.IsDoingQuestNpc and QuestEngine and (QuestEngine.CancelRequested or (not Config.AutoAcceptSenseiMoro and not Config.AutoAcceptDailyNPCQuests)) then
+        if State.IsDoingQuestNpc and State.QuestEngine and (State.QuestEngine.CancelRequested or (not Config.AutoAcceptSenseiMoro and not Config.AutoAcceptDailyNPCQuests)) then
             return finishGlide(false)
         end
         if State.IsMiningComet and (not Config.PrioritizeCometRocks or (RaidEngine and ((RaidEngine.IsInActiveRun and RaidEngine.IsInActiveRun()) or (RaidEngine.ShouldPauseMiningForRaid and RaidEngine.ShouldPauseMiningForRaid())))) then
@@ -4858,7 +5002,28 @@ function CombatEngine.TriggerParry(attacker, isUnparryable)
             local sidestep = Vector3.new(-stepDir.Z, 0, stepDir.X)
             CombatEngine.DodgeUntil = os.clock() + 0.55
             if not State.HRP.Anchored and not CombatEngine.HoverLockActive then
-                local dodgeVel = (stepDir * 34) + (sidestep * 18) + Vector3.new(0, 6, 0)
+                -- Verify solid ground exists along the dodge vector so velocity impulses never launch the player off a Tower platform into the void!
+                local chosenDir = (stepDir * 0.88 + sidestep * 0.47).Unit
+                if NavEngine and type(NavEngine.RaycastSolidFloor) == "function" then
+                    local testP = State.HRP.Position + chosenDir * 8.0
+                    local hasFloor = NavEngine.RaycastSolidFloor(testP + Vector3.new(0, 4.0, 0), Vector3.new(0, -24.0, 0))
+                    if not hasFloor then
+                        local altDir = (stepDir * 0.5 - sidestep * 0.86).Unit
+                        local altFloor = NavEngine.RaycastSolidFloor(State.HRP.Position + altDir * 8.0 + Vector3.new(0, 4.0, 0), Vector3.new(0, -24.0, 0))
+                        if altFloor then
+                            chosenDir = altDir
+                        else
+                            local safeRoomPos = NavEngine.GetRaidRoomSafeFloorPos and select(1, NavEngine.GetRaidRoomSafeFloorPos(State.HRP.Position))
+                            if safeRoomPos then
+                                local toCenter = Vector3.new(safeRoomPos.X - State.HRP.Position.X, 0, safeRoomPos.Z - State.HRP.Position.Z)
+                                chosenDir = (toCenter.Magnitude > 0.5) and toCenter.Unit or -stepDir
+                            else
+                                chosenDir = sidestep
+                            end
+                        end
+                    end
+                end
+                local dodgeVel = (chosenDir * 32) + Vector3.new(0, 4, 0)
                 State.HRP.AssemblyLinearVelocity = dodgeVel
             elseif Config.AutoMobFarm or Config.AutoRaid or State.InAutoDefense then
                 local yLift = NavEngine.IsUnderCombatMode(Config.MobFarmPositionMode) and 0 or 2.0
@@ -7742,8 +7907,8 @@ task.spawn(function()
                             end
                         end
 
-                        -- 4. Mining Execution: swing pickaxe when locked in stance (use horizontal reach so tall crystals/icebergs always count)
-                        local maxReach = math.max(primary.Size.X, primary.Size.Z) * 0.5 + 8.0
+                        -- 4. Mining Execution: swing pickaxe when locked in stance (use true 2D half-diagonal so wide Blossom/Eclipse Boulders always count)
+                        local maxReach = math.sqrt(primary.Size.X * primary.Size.X + primary.Size.Z * primary.Size.Z) * 0.5 + 8.0
                         local horizToRock = State.HRP and Vector3.new(State.HRP.Position.X - rockPos.X, 0, State.HRP.Position.Z - rockPos.Z).Magnitude or distToRock
                         local canMine = (horizToRock <= maxReach) and (horizDist <= 2.5)
 
@@ -7924,6 +8089,44 @@ task.spawn(function()
                                     MiningEngine.SwingsOnTarget = 0
                                     MiningEngine.NoDamageSwings = 0
                                     task.wait(0.18) -- Brief delay for ore drop replication before next rock
+                                end
+                            end
+                        elseif horizDist <= 2.5 then
+                            -- Recovery guard: arrived at targetCFrame (horizDist <= 2.5) yet still outside maxReach (canMine == false).
+                            -- NEVER deadlock staring at the rock! Drop 2x partner stance first, else invalidate cache & switch rocks cleanly.
+                            local nowUnreach = os.clock()
+                            if partnerRock then
+                                MiningEngine.MultiRockFallback = MiningEngine.MultiRockFallback or {}
+                                MiningEngine.MultiRockFallback[rock] = nowUnreach + 18.0
+                                MiningEngine.SetRockLocalCollision(partnerRock, true)
+                                MiningEngine.PartnerRock = nil
+                                MiningEngine.PartnerLastHp = nil
+                                MiningEngine.PartnerLastDamageTime = nil
+                                NavEngine.CachedRock = nil
+                                NavEngine.CachedPartnerRock = nil
+                                MiningEngine.TargetLastDamageTime = nowUnreach
+                            else
+                                NavEngine.CachedRock = nil
+                                NavEngine.CachedPartnerRock = nil
+                                if not MiningEngine.TargetLastDamageTime then
+                                    MiningEngine.TargetLastDamageTime = nowUnreach
+                                elseif (nowUnreach - MiningEngine.TargetLastDamageTime) >= 2.2 then
+                                    MiningEngine.SafeUnanchor()
+                                    MiningEngine.Blacklist[rock] = nowUnreach + math.min(15, Config.StuckRockBlacklistTime or 45)
+                                    MiningEngine.SetRockLocalCollision(rock, true)
+                                    State.TargetRock = nil
+                                    State.CurrentRock = nil
+                                    State.LastMinedRock = nil
+                                    MiningEngine.TargetLastHp = nil
+                                    MiningEngine.TargetLastDamageTime = nil
+                                    local nextRock = MiningEngine.FindBestRock()
+                                    if nextRock then
+                                        State.TargetRock = nextRock
+                                        State.CurrentRock = nextRock
+                                        State.LastMinedRock = nextRock
+                                        MiningEngine.TargetLastHp = nextRock:GetAttribute("Health")
+                                        MiningEngine.TargetLastDamageTime = nowUnreach
+                                    end
                                 end
                             end
                         end
@@ -9747,23 +9950,56 @@ function ForgeEngine.SellMiscBasket(basket)
     if not hasPass and not cey then return false end
 
     if hasPass then
-        local soldAny = false
-        pcall(function()
-            local KnitPkg = safeRequire(ReplicatedStorage.Shared.Packages.Knit)
-            local InvSvc = KnitPkg.GetService("InventoryService")
-            if InvSvc then
-                local _, res = InvSvc:SellAnywhere(basket):await()
-                soldAny = (res == true)
+        -- Chunk large baskets (e.g., 40+ dungeon runes) so SellAnywhere never hits a payload cap, prefer native RF with game-thread Knit fallback,
+        -- and ALWAYS verify removal via Replica regardless of whether SellAnywhere returns true, a table, or nil!
+        local chunks = {}
+        local curChunk, curCnt = {}, 0
+        for k, q in pairs(basket) do
+            curChunk[k] = q
+            curCnt = curCnt + 1
+            if curCnt >= 35 then
+                table.insert(chunks, curChunk)
+                curChunk, curCnt = {}, 0
             end
-        end)
-        if soldAny then
-            local pollT = os.clock()
-            while (os.clock() - pollT) < 0.8 do
-                if ForgeEngine.CountMiscBasketRemaining(basket) < beforeRem then return true end
-                task.wait(0.1)
-            end
-            if ForgeEngine.CountMiscBasketRemaining(basket) < beforeRem then return true end
         end
+        if curCnt > 0 then table.insert(chunks, curChunk) end
+
+        for _, chBasket in ipairs(chunks) do
+            local chBefore = ForgeEngine.CountMiscBasketRemaining(chBasket)
+            local invoked = false
+            if Remotes.SellAnywhere then
+                local okRaw = pcall(function()
+                    Remotes.SellAnywhere:InvokeServer(chBasket)
+                end)
+                invoked = okRaw
+            end
+            local removedChunk = false
+            if invoked then
+                local pollRaw = os.clock()
+                while (os.clock() - pollRaw) < 0.75 do
+                    if ForgeEngine.CountMiscBasketRemaining(chBasket) < chBefore then
+                        removedChunk = true
+                        break
+                    end
+                    task.wait(0.08)
+                end
+            end
+            if not removedChunk then
+                runAsGameThread(function()
+                    local KnitPkg = safeRequire(ReplicatedStorage.Shared.Packages.Knit)
+                    local InvSvc = KnitPkg and KnitPkg.GetService("InventoryService")
+                    if InvSvc and type(InvSvc.SellAnywhere) == "function" then
+                        pcall(function() InvSvc:SellAnywhere(chBasket):await() end)
+                    end
+                end, 3.0)
+                local pollT = os.clock()
+                while (os.clock() - pollT) < 0.8 do
+                    if ForgeEngine.CountMiscBasketRemaining(chBasket) < chBefore then break end
+                    task.wait(0.1)
+                end
+            end
+        end
+        if ForgeEngine.CountMiscBasketRemaining(basket) < beforeRem then return true end
     end
 
     if not cey then return false end
@@ -12221,6 +12457,34 @@ function ForgeEngine.EnsureMinigameHooks(fcInstance)
         return gradeRatio
     end
 
+    local function wrapHammerRemoteInvoke(rf)
+        if not rf or typeof(getcallbackvalue) ~= "function" then return false end
+        local okCb, curCb = pcall(getcallbackvalue, rf, "OnClientInvoke")
+        if okCb and type(curCb) == "function" then
+            if curCb == ForgeEngine._WrappedHammerInvoke then
+                return true
+            end
+            local origInvoke = curCb
+            local wrapped
+            wrapped = function(p84, ...)
+                local out = table.pack(origInvoke(p84, ...))
+                if ScriptRunning and _G.__TheForge_RunEpoch == MY_RUN_EPOCH and (Config.AutoHammer or State.IsAutoForging) and type(p84) == "table" then
+                    local st = tonumber(p84.StartTime)
+                    local lt = tonumber(p84.Lifetime)
+                    if st and lt and lt > 0 then
+                        return st + (lt * getHammerGradeRatio())
+                    end
+                end
+                return table.unpack(out, 1, out.n)
+            end
+            ForgeEngine._WrappedHammerInvoke = wrapped
+            pcall(function() rf.OnClientInvoke = wrapped end)
+            return true
+        end
+        return false
+    end
+    ForgeEngine.WrapHammerRemoteInvoke = wrapHammerRemoteInvoke
+
     if not OrigHooks["AutoHammer_NoteHook"] then
         pcall(function()
             local hammerMod = fcFolder:FindFirstChild("HammerMinigame")
@@ -12232,9 +12496,14 @@ function ForgeEngine.EnsureMinigameHooks(fcInstance)
                         local lifetime = tonumber(noteData.Lifetime)
                         if lifetime and lifetime > 0 then
                             local targetDur = math.max(0.01, lifetime * getHammerGradeRatio())
-                            -- Yield cleanly (no VM-freezing busy-spin so concurrent overlapping notes never stall each other!)
-                            local waitDur = math.max(0.01, targetDur - 0.002)
-                            task.wait(waitDur)
+                            local tStart = workspace:GetServerTimeNow()
+                            local coarseWait = targetDur - 0.024
+                            if coarseWait > 0.005 then
+                                task.wait(coarseWait)
+                            end
+                            while ScriptRunning and (workspace:GetServerTimeNow() - tStart) < (targetDur - 0.004) do
+                                RunService.Heartbeat:Wait()
+                            end
                             return true
                         end
                     end
@@ -12243,35 +12512,23 @@ function ForgeEngine.EnsureMinigameHooks(fcInstance)
             end
             if HammerMG and type(HammerMG.Start) == "function" and not OrigHooks["AutoHammer_Start"] then
                 local rf = hammerMod and hammerMod:FindFirstChild("RemoteFunction")
+                ForgeEngine._HammerRF = rf
                 local oldHammerStart
                 oldHammerStart = safeHook(HammerMG, "Start", "AutoHammer_Start", function(self, minigameData, ...)
+                    if type(minigameData) == "table" then
+                        ForgeEngine._LastHammerData = minigameData
+                    end
                     local res = table.pack(oldHammerStart(self, minigameData, ...))
                     if ScriptRunning and rf and typeof(getcallbackvalue) == "function" then
                         -- HammerMinigame.Start assigns `rf.OnClientInvoke` inside `task.delay(4, ...)` after the mold breaks.
-                        -- Wrap it once assigned so every Hammer note returns exact `StartTime + Lifetime * gradeRatio` (0.000ms error).
+                        -- Watch every Heartbeat (NOT 80ms!) so we wrap OnClientInvoke on the VERY FIRST frame before Note #1 arrives!
                         task.spawn(function()
-                            local deadline = os.clock() + 6.5
+                            local deadline = os.clock() + 10.0
                             while ScriptRunning and _G.__TheForge_RunEpoch == MY_RUN_EPOCH and os.clock() < deadline do
-                                local okCb, curCb = pcall(getcallbackvalue, rf, "OnClientInvoke")
-                                if okCb and type(curCb) == "function" and curCb ~= ForgeEngine._WrappedHammerInvoke then
-                                    local origInvoke = curCb
-                                    local wrapped
-                                    wrapped = function(p84, ...)
-                                        local out = table.pack(origInvoke(p84, ...))
-                                        if ScriptRunning and _G.__TheForge_RunEpoch == MY_RUN_EPOCH and (Config.AutoHammer or State.IsAutoForging) and type(p84) == "table" then
-                                            local st = tonumber(p84.StartTime)
-                                            local lt = tonumber(p84.Lifetime)
-                                            if st and lt and lt > 0 then
-                                                return st + (lt * getHammerGradeRatio())
-                                            end
-                                        end
-                                        return table.unpack(out, 1, out.n)
-                                    end
-                                    ForgeEngine._WrappedHammerInvoke = wrapped
-                                    pcall(function() rf.OnClientInvoke = wrapped end)
+                                if wrapHammerRemoteInvoke(rf) then
                                     break
                                 end
-                                task.wait(0.08)
+                                RunService.Heartbeat:Wait()
                             end
                         end)
                     end
@@ -12282,8 +12539,8 @@ function ForgeEngine.EnsureMinigameHooks(fcInstance)
     end
 
     -- 1B. MeltMinigame & PourMinigame 100% Masterwork Timing Hooks
-    -- Runs the 100% real MeltMinigame:Start & PourMinigame:Start for full wall-clock duration, then clamps out
-    -- frame-rate / decay / 0.25s Janitor overshoot so ClientTime lands cleanly at StartTime + RequiredTime + 0.001 (exact 100%!).
+    -- Runs the 100% real MeltMinigame:Start & PourMinigame:Start for full wall-clock duration, then snaps
+    -- ClientTime cleanly to exact StartTime + RequiredTime + 0.001 (0.000s jitter -> exact 100% Masterwork!).
     if not OrigHooks["AutoMelt_Start"] then
         pcall(function()
             local meltMod = fcFolder:FindFirstChild("MeltMinigame")
@@ -12291,15 +12548,15 @@ function ForgeEngine.EnsureMinigameHooks(fcInstance)
             if MeltMG and type(MeltMG.Start) == "function" then
                 local oldMeltStart
                 oldMeltStart = safeHook(MeltMG, "Start", "AutoMelt_Start", function(self, minigameData, ...)
+                    if type(minigameData) == "table" then
+                        ForgeEngine._LastMeltData = minigameData
+                    end
                     local res = table.pack(oldMeltStart(self, minigameData, ...))
                     if ScriptRunning and (Config.AutoMelt or State.IsAutoForging) and type(minigameData) == "table" then
                         local st = tonumber(minigameData.StartTime)
-                        local req = tonumber(minigameData.RequiredTime)
+                        local req = tonumber(minigameData.RequiredTime or minigameData.Time)
                         if st and req and req > 0 and type(res[1]) == "number" then
-                            local perfectTime = st + req + 0.001
-                            if res[1] > perfectTime then
-                                res[1] = perfectTime
-                            end
+                            res[1] = st + req + 0.001
                         end
                     end
                     return table.unpack(res, 1, res.n)
@@ -12314,15 +12571,15 @@ function ForgeEngine.EnsureMinigameHooks(fcInstance)
             if PourMG and type(PourMG.Start) == "function" then
                 local oldPourStart
                 oldPourStart = safeHook(PourMG, "Start", "AutoPour_Start", function(self, minigameData, ...)
+                    if type(minigameData) == "table" then
+                        ForgeEngine._LastPourData = minigameData
+                    end
                     local res = table.pack(oldPourStart(self, minigameData, ...))
                     if ScriptRunning and (Config.AutoPour or State.IsAutoForging) and type(minigameData) == "table" then
                         local st = tonumber(minigameData.StartTime)
-                        local req = tonumber(minigameData.RequiredTime)
+                        local req = tonumber(minigameData.RequiredTime or minigameData.Time)
                         if st and req and req > 0 and type(res[1]) == "number" then
-                            local perfectTime = st + req + 0.001
-                            if res[1] > perfectTime then
-                                res[1] = perfectTime
-                            end
+                            res[1] = st + req + 0.001
                         end
                     end
                     return table.unpack(res, 1, res.n)
@@ -12331,9 +12588,11 @@ function ForgeEngine.EnsureMinigameHooks(fcInstance)
         end)
     end
 
-    -- 2. GolemMinigame Native Hooks (Mould / Build / Awaken)
-    -- Uses GolemMinigame's native built-in `AutoPlay = true` driver (zero VIM / zero mouse clicks, 100% PC & Mobile safe)
-    -- and enforces exact 1.0 (100% Perfect Masterwork) accuracy on Mould and Build return values sent to ForgeService!
+    -- 2. GolemMinigame Native Hooks (Mould / Build / Awaken) + ForgeController.ChangeSequence Timing Hook
+    -- Uses GolemMinigame's native built-in `AutoPlay = true` driver (zero VIM / zero mouse clicks, 100% PC & Mobile safe),
+    -- captures Golem `MinigameData` (StartTime / RequiredTime), enforces exact 1.0 Accuracy on Mould & Build, AND clamps
+    -- ForgeController:ChangeSequence("Hammer", { ClientTime = workspace:GetServerTimeNow(), Accuracy = v39 }) to exact
+    -- `StartTime + RequiredTime + 0.001` so Golem forging achieves 100% Masterwork every single time (just like Armor/Weapons!).
     if not OrigHooks["Golem_Mould"] then
         pcall(function()
             local golemMod = fcFolder:FindFirstChild("GolemMinigame")
@@ -12342,12 +12601,15 @@ function ForgeEngine.EnsureMinigameHooks(fcInstance)
                 ForgeEngine.GolemMG = GolemMG
                 if type(GolemMG.Mould) == "function" and not OrigHooks["Golem_Mould"] then
                     local oldMould
-                    oldMould = safeHook(GolemMG, "Mould", "Golem_Mould", function(self, ...)
-                        local auto = ScriptRunning and (Config.AutoPour or State.IsAutoForging)
+                    oldMould = safeHook(GolemMG, "Mould", "Golem_Mould", function(self, minigameData, ...)
+                        if type(minigameData) == "table" then
+                            ForgeEngine._LastGolemMouldData = minigameData
+                        end
+                        local auto = ScriptRunning and (Config.AutoPour or Config.AutoHammer or State.IsAutoForging)
                         local prevAuto = GolemMG.AutoPlay
                         State.GolemPhase = "Mould"
                         if auto then GolemMG.AutoPlay = true end
-                        local res = table.pack(pcall(oldMould, self, ...))
+                        local res = table.pack(pcall(oldMould, self, minigameData, ...))
                         GolemMG.AutoPlay = prevAuto
                         if State.GolemPhase == "Mould" then State.GolemPhase = nil end
                         if not res[1] then error(res[2]) end
@@ -12359,12 +12621,15 @@ function ForgeEngine.EnsureMinigameHooks(fcInstance)
                 end
                 if type(GolemMG.Build) == "function" and not OrigHooks["Golem_Build"] then
                     local oldBuild
-                    oldBuild = safeHook(GolemMG, "Build", "Golem_Build", function(self, ...)
+                    oldBuild = safeHook(GolemMG, "Build", "Golem_Build", function(self, minigameData, ...)
+                        if type(minigameData) == "table" then
+                            ForgeEngine._LastGolemBuildData = minigameData
+                        end
                         local auto = ScriptRunning and (Config.AutoHammer or State.IsAutoForging)
                         local prevAuto = GolemMG.AutoPlay
                         State.GolemPhase = "Build"
                         if auto then GolemMG.AutoPlay = true end
-                        local res = table.pack(pcall(oldBuild, self, ...))
+                        local res = table.pack(pcall(oldBuild, self, minigameData, ...))
                         GolemMG.AutoPlay = prevAuto
                         if State.GolemPhase == "Build" then State.GolemPhase = nil end
                         if not res[1] then error(res[2]) end
@@ -12388,6 +12653,89 @@ function ForgeEngine.EnsureMinigameHooks(fcInstance)
                         return table.unpack(res, 2, res.n)
                     end)
                 end
+            end
+        end)
+    end
+
+    -- 2B. ForgeController.ChangeSequence Payload Sanitizer (fixes Golem Pour->Hammer raw workspace:GetServerTimeNow() overshoot!)
+    if not OrigHooks["Forge_ChangeSequence"] then
+        pcall(function()
+            local FC = fcInstance
+            if not FC then
+                local KnitPkg = safeRequire(ReplicatedStorage.Shared.Packages.Knit)
+                FC = SafeGetController("ForgeController", KnitPkg)
+            end
+            if type(FC) == "table" and type(FC.ChangeSequence) == "function" then
+                local oldChangeSeq
+                oldChangeSeq = safeHook(FC, "ChangeSequence", "Forge_ChangeSequence", function(self, seq, payload, ...)
+                    local wrappedHammerNow = false
+                    if ScriptRunning and type(payload) == "table" then
+                        if seq == "Pour" and (Config.AutoMelt or State.IsAutoForging) and type(payload.ClientTime) == "number" then
+                            local md = ForgeEngine._LastMeltData
+                            local st = md and tonumber(md.StartTime)
+                            local req = md and tonumber(md.RequiredTime or md.Time)
+                            if st and req and req > 0 then
+                                payload.ClientTime = st + req + 0.001
+                            end
+                        elseif seq == "Hammer" and payload.Accuracy ~= nil and (Config.AutoPour or Config.AutoHammer or State.IsAutoForging) then
+                            -- Golem Mould -> Hammer: ForgeController passes raw workspace:GetServerTimeNow() (~15-20s overshoot!).
+                            -- Snap ClientTime to exact StartTime + RequiredTime + 0.001 from Golem Mould's MinigameData + enforce Accuracy = 1.0!
+                            payload.Accuracy = 1.0
+                            local md = ForgeEngine._LastGolemMouldData
+                            local st = md and tonumber(md.StartTime)
+                            local req = md and tonumber(md.RequiredTime or md.Time or md.Duration or md.TargetTime)
+                            if st and req and req > 0 then
+                                payload.ClientTime = st + req + 0.001
+                            end
+                        elseif seq == "Water" and payload.Accuracy ~= nil and (Config.AutoHammer or State.IsAutoForging) then
+                            -- Golem Build -> Water: enforce exact Accuracy = 1.0 (and snap ClientTime if ever attached)
+                            payload.Accuracy = 1.0
+                            if type(payload.ClientTime) == "number" then
+                                local md = ForgeEngine._LastGolemBuildData
+                                local st = md and tonumber(md.StartTime)
+                                local req = md and tonumber(md.RequiredTime or md.Time or md.Duration or md.TargetTime)
+                                if st and req and req > 0 then
+                                    payload.ClientTime = st + req + 0.001
+                                end
+                            end
+                        elseif seq == "Water" and payload.Accuracy == nil and (Config.AutoHammer or State.IsAutoForging) then
+                            -- Armor / Weapon Hammer -> Water: server begins invoking HammerMinigame.RemoteFunction.OnClientInvoke
+                            -- RIGHT AFTER ChangeSequence("Water", { ClientTime = v49 - 4 })! Synchronously wrap OnClientInvoke BEFORE
+                            -- forwarding to server so Note #1 NEVER slips through unwrapped!
+                            local rf = ForgeEngine._HammerRF
+                            if rf and type(ForgeEngine.WrapHammerRemoteInvoke) == "function" then
+                                local waitEnd = os.clock() + 0.55
+                                while ScriptRunning and os.clock() < waitEnd do
+                                    if ForgeEngine.WrapHammerRemoteInvoke(rf) then
+                                        wrappedHammerNow = true
+                                        break
+                                    end
+                                    RunService.Heartbeat:Wait()
+                                end
+                            end
+                        end
+                    end
+                    -- Lightweight diagnostic ring buffer (last 8 sequences) for instant live debugging
+                    if seq == "Pour" or seq == "Hammer" or seq == "Water" or seq == "Showcase" then
+                        local trace = _G.__TheForge_LastForgeTrace
+                        if type(trace) ~= "table" then
+                            trace = {}
+                            _G.__TheForge_LastForgeTrace = trace
+                        end
+                        table.insert(trace, {
+                            t = os.clock(),
+                            seq = seq,
+                            itemType = self and self.ItemType,
+                            clientTime = type(payload) == "table" and payload.ClientTime or nil,
+                            accuracy = type(payload) == "table" and payload.Accuracy or nil,
+                            wrappedHammer = wrappedHammerNow,
+                            mouldData = seq == "Hammer" and ForgeEngine._LastGolemMouldData or nil,
+                            buildData = seq == "Water" and ForgeEngine._LastGolemBuildData or nil,
+                        })
+                        while #trace > 8 do table.remove(trace, 1) end
+                    end
+                    return oldChangeSeq(self, seq, payload, ...)
+                end)
             end
         end)
     end
@@ -12498,7 +12846,7 @@ function ForgeEngine.EnsureMinigameHooks(fcInstance)
         end)
     end
 
-    return (OrigHooks["AutoHammer_NoteHook"] ~= nil and ForgeEngine.RenderStepDriverBound == true)
+    return (OrigHooks["AutoHammer_NoteHook"] ~= nil and OrigHooks["Forge_ChangeSequence"] ~= nil and ForgeEngine.RenderStepDriverBound == true)
 end
 
 task.spawn(function()
@@ -13291,6 +13639,9 @@ SkillEngine = {
     CastingSlot = nil,
     CastingUntil = 0,
     LastCastAttempt = 0,
+    BurstActive = false,
+    BurstPhaseText = nil,
+    PatienceMaxCache = nil,
     LastMasterySweep = 0,
     LastDoubleUseAt = 0,
     StatusLabel = nil,
@@ -13298,7 +13649,87 @@ SkillEngine = {
 }
 
 function SkillEngine.IsCastingSkill()
-    return SkillEngine.CastingSlot ~= nil and os.clock() < (SkillEngine.CastingUntil or 0)
+    return SkillEngine.BurstActive == true
+        or (SkillEngine.CastingSlot ~= nil and os.clock() < (SkillEngine.CastingUntil or 0))
+end
+
+function SkillEngine.GetPatienceMax()
+    if SkillEngine.PatienceMaxCache then
+        return SkillEngine.PatienceMaxCache
+    end
+    local maxPct = 140
+    pcall(function()
+        local ET = safeRequire(ReplicatedStorage.Shared.Data.EclipseTraits)
+        if type(ET) == "table" and type(ET.Patience) == "table" and tonumber(ET.Patience.Max) then
+            maxPct = tonumber(ET.Patience.Max)
+        end
+    end)
+    SkillEngine.PatienceMaxCache = maxPct
+    return maxPct
+end
+
+-- Reads server-replicated Ewalkerite (Patience & Integrity) attributes directly off LocalPlayer.Character:
+--   PatiencePer   = bonus % per second (e.g. 4)
+--   PatienceSince = server timestamp (workspace:GetServerTimeNow()) when stacks started
+-- Matches server formula in Shared.Data.Traits.Primary.PatienceIntegrity.Consume:
+--   bonusPct = math.min(EclipseTraits.Patience.Max, PatiencePer * math.floor(elapsed))
+function SkillEngine.GetBurstChargeState()
+    local char = State.Character or (LocalPlayer and LocalPlayer.Character)
+    local perSec = char and (tonumber(char:GetAttribute("PatiencePer")) or 0) or 0
+    local since = char and tonumber(char:GetAttribute("PatienceSince")) or nil
+    local maxPct = SkillEngine.GetPatienceMax()
+
+    if perSec <= 0 or not since then
+        return {
+            hasTrait = false,
+            perSec = 0,
+            elapsed = 0,
+            reqSec = 0,
+            remaining = 0,
+            ratio = 1,
+            ready = true,
+            bonusPct = 0,
+            maxBonusPct = maxPct,
+        }
+    end
+
+    local rawElapsed = math.max(0, workspace:GetServerTimeNow() - since)
+    -- 50ms clock-skew guard so server's math.floor(os.clock() - start) never lands 1 second short
+    local safeElapsed = math.max(0, rawElapsed - 0.05)
+    local bonusPct = math.min(maxPct, perSec * math.floor(safeElapsed))
+    local reqSec = math.ceil(maxPct / perSec)
+    local remaining = math.max(0, reqSec - safeElapsed)
+    local ratio = (maxPct > 0) and math.clamp(bonusPct / maxPct, 0, 1) or 1
+    return {
+        hasTrait = true,
+        perSec = perSec,
+        elapsed = math.min(safeElapsed, reqSec),
+        reqSec = reqSec,
+        remaining = remaining,
+        ratio = ratio,
+        ready = bonusPct >= maxPct,
+        bonusPct = bonusPct,
+        maxBonusPct = maxPct,
+    }
+end
+
+function SkillEngine.GetBurstSlotQueue()
+    local order = tostring(Config.AutoWeaponSkillBurstOrder or "Slot A -> Slot B")
+    local wantA = (Config.AutoWeaponSkillA ~= false)
+    local wantB = (Config.AutoWeaponSkillB ~= false)
+    local queue = {}
+    if order == "Slot B -> Slot A" then
+        if wantB then table.insert(queue, "B") end
+        if wantA then table.insert(queue, "A") end
+    elseif order == "Slot A Only" then
+        if wantA then table.insert(queue, "A") end
+    elseif order == "Slot B Only" then
+        if wantB then table.insert(queue, "B") end
+    else
+        if wantA then table.insert(queue, "A") end
+        if wantB then table.insert(queue, "B") end
+    end
+    return queue
 end
 
 function SkillEngine.GetEquippedWeaponInfo()
@@ -13370,11 +13801,15 @@ function SkillEngine.GetMasteryScrollCounts()
     return normal, dbl
 end
 
-function SkillEngine.CastSlot(slot, force)
+function SkillEngine.CastSlot(slot, force, opts)
     if not ScriptRunning or not Remotes.WeaponSkillBegin or not Remotes.WeaponSkillRelease then return false end
     if slot ~= "A" and slot ~= "B" then return false end
     if not State.Character or not State.Humanoid or State.Humanoid.Health <= 0 then return false end
-    if SkillEngine.IsCastingSkill() then return false end
+    local inBurst = (type(opts) == "table" and opts.inBurst == true)
+    local fullCharge = (type(opts) == "table" and opts.fullCharge == true)
+    local syncCast = (type(opts) == "table" and opts.sync == true)
+    local slotBusy = SkillEngine.CastingSlot ~= nil and os.clock() < (SkillEngine.CastingUntil or 0)
+    if slotBusy or ((not inBurst) and SkillEngine.BurstActive == true) then return false end
     if not force then
         if State.IsUsingPotion or State.UsingPotionCycle or State.InDefenseRegen or CombatEngine.IsBlockingOrParrying() then
             return false
@@ -13386,7 +13821,7 @@ function SkillEngine.CastSlot(slot, force)
 
     local tool = State.Character:FindFirstChildWhichIsA("Tool")
     if not tool or tool.Name ~= "Weapon" then
-        if force then
+        if force or inBurst then
             CombatEngine.EnsureWeaponEquipped()
             task.wait(0.08)
             tool = State.Character and State.Character:FindFirstChildWhichIsA("Tool")
@@ -13402,10 +13837,11 @@ function SkillEngine.CastSlot(slot, force)
     local chargeTbl = sk.Charge or (sk.Dash and sk.Dash.Charge)
     local holdSec = 0.10
     if chargeTbl and tonumber(chargeTbl.Time) then
-        local ratio = math.clamp(tonumber(Config.AutoWeaponSkillChargeRatio) or 1.0, 0.25, 1.0)
-        holdSec = math.clamp(tonumber(chargeTbl.Time) * ratio + 0.06, 0.15, 2.2)
+        local ratio = fullCharge and 1.0 or math.clamp(tonumber(Config.AutoWeaponSkillChargeRatio) or 1.0, 0.25, 1.0)
+        holdSec = math.clamp(tonumber(chargeTbl.Time) * ratio + (fullCharge and 0.08 or 0.06), 0.15, 2.5)
     elseif sk.Rush then
-        holdSec = math.clamp(math.min(tonumber(sk.Rush.MaxHold) or 1.2, 0.95), 0.20, 1.8)
+        local maxHold = tonumber(sk.Rush.MaxHold) or 1.2
+        holdSec = fullCharge and math.clamp(maxHold, 0.25, 2.2) or math.clamp(math.min(maxHold, 0.95), 0.20, 1.8)
     end
 
     local castDur = math.max(holdSec + 0.15, math.min(tonumber(sk.Duration) or 0.8, 1.6))
@@ -13413,11 +13849,13 @@ function SkillEngine.CastSlot(slot, force)
     SkillEngine.CastingUntil = os.clock() + castDur
     SkillEngine.LastCastAttempt = os.clock()
 
-    task.spawn(function()
+    local function runCast()
+        local castSucceeded = false
         local okBegin, resBegin = pcall(function()
             return Remotes.WeaponSkillBegin:InvokeServer(slot)
         end)
         if okBegin and resBegin ~= false then
+            castSucceeded = true
             task.wait(holdSec)
             pcall(function()
                 Remotes.WeaponSkillRelease:InvokeServer(slot)
@@ -13426,6 +13864,104 @@ function SkillEngine.CastSlot(slot, force)
         if SkillEngine.CastingSlot == slot then
             SkillEngine.CastingSlot = nil
             SkillEngine.CastingUntil = math.min(SkillEngine.CastingUntil or 0, os.clock() + 0.18)
+        end
+        return castSucceeded
+    end
+
+    if syncCast then
+        return runCast()
+    end
+    task.spawn(runCast)
+    return true
+end
+
+function SkillEngine.IsBurstTargetValid(tgtMob, mHRP, checkMinHp)
+    if not tgtMob or not tgtMob.Parent then return false end
+    local hum = tgtMob:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then return false end
+    if CombatEngine.IsBossShielded(tgtMob) then return false end
+    local part = mHRP or tgtMob:FindFirstChild("HumanoidRootPart") or tgtMob:FindFirstChildWhichIsA("BasePart")
+    if part and State.HRP and (part.Position - State.HRP.Position).Magnitude > 38.0 then
+        return false
+    end
+    if checkMinHp then
+        local minPct = math.clamp(tonumber(Config.AutoWeaponSkillBurstMinMobHpPct) or 0, 0, 95)
+        if minPct > 0 and (hum.MaxHealth or 0) > 0 then
+            local hpPct = (hum.Health / hum.MaxHealth) * 100
+            if hpPct < minPct then
+                return false
+            end
+        end
+    end
+    return true
+end
+
+function SkillEngine.CastBurst(tgtMob, mHRP, force)
+    if not ScriptRunning or not Remotes.WeaponSkillBegin or not Remotes.WeaponSkillRelease then return false end
+    if not State.Character or not State.Humanoid or State.Humanoid.Health <= 0 then return false end
+    if SkillEngine.IsCastingSkill() then return false end
+
+    if not force then
+        if State.IsUsingPotion or State.UsingPotionCycle or State.InDefenseRegen or CombatEngine.IsBlockingOrParrying() then
+            return false
+        end
+        if RaidEngine and (RaidEngine.RecoveringHP or RaidEngine.AsuraState == "HEALING" or RaidEngine.AsuraState == "EVADING" or RaidEngine.AsuraState == "VOID_RECOVERY" or RaidEngine.AsuraState == "CUTSCENE") then
+            return false
+        end
+        if Config.AutoWeaponSkillOnlyCombat ~= false then
+            if not SkillEngine.IsBurstTargetValid(tgtMob, mHRP, true) then
+                return false
+            end
+        end
+    end
+
+    local info = SkillEngine.GetEquippedWeaponInfo()
+    local rawQueue = SkillEngine.GetBurstSlotQueue()
+    local activeQueue = {}
+    for _, slot in ipairs(rawQueue) do
+        if info.loadout and info.loadout[slot] then
+            if not force and SkillEngine.GetSlotCooldown(slot) > 0.05 then
+                -- Wait until every enabled burst slot is off cooldown before unleashing the burst
+                return false
+            end
+            if SkillEngine.GetSlotCooldown(slot) <= 0.05 then
+                table.insert(activeQueue, slot)
+            end
+        end
+    end
+    if #activeQueue == 0 then return false end
+
+    SkillEngine.BurstActive = true
+    SkillEngine.BurstPhaseText = "Bursting " .. table.concat(activeQueue, " -> ")
+    SkillEngine.LastCastAttempt = os.clock()
+
+    task.spawn(function()
+        local okBurst = pcall(function()
+            for idx, slot in ipairs(activeQueue) do
+                if not ScriptRunning or not State.Character or not State.Humanoid or State.Humanoid.Health <= 0 then
+                    break
+                end
+                if idx > 1 then
+                    -- Brief settle delay between Slot 1 release and Slot 2 begin
+                    task.wait(0.14)
+                    -- If Slot 1 already 1-tapped the mob and no other valid target is in range, stop burst cleanly
+                    if not force and Config.AutoWeaponSkillOnlyCombat ~= false then
+                        local liveTarget = (tgtMob and tgtMob.Parent and SkillEngine.IsBurstTargetValid(tgtMob, mHRP, false)) and tgtMob
+                            or ((State.CurrentMob and SkillEngine.IsBurstTargetValid(State.CurrentMob, nil, false)) and State.CurrentMob)
+                            or ((State.TargetMob and SkillEngine.IsBurstTargetValid(State.TargetMob, nil, false)) and State.TargetMob)
+                        if not liveTarget then
+                            break
+                        end
+                    end
+                end
+                SkillEngine.BurstPhaseText = string.format("Bursting Slot %s (%d/%d)", slot, idx, #activeQueue)
+                SkillEngine.CastSlot(slot, force, { fullCharge = true, sync = true, inBurst = true })
+            end
+        end)
+        SkillEngine.BurstActive = false
+        SkillEngine.BurstPhaseText = nil
+        if not okBurst then
+            SkillEngine.CastingSlot = nil
         end
     end)
     return true
@@ -13437,13 +13973,20 @@ function SkillEngine.TryAutoCast(tgtMob, mHRP)
     if (now - (SkillEngine.LastCastAttempt or 0)) < 0.35 then return false end
     if SkillEngine.IsCastingSkill() then return false end
 
+    -- Ewalkerite Trait Mode: read server-replicated PatienceSince / PatiencePer directly off Character.
+    -- Holds ALL skills until Patience reaches +140% MAX, then unleashes a 100% max-charge burst.
+    if Config.AutoWeaponSkillEwalkeriteBurst then
+        local charge = SkillEngine.GetBurstChargeState()
+        if charge.hasTrait then
+            if not charge.ready then
+                return false
+            end
+            return SkillEngine.CastBurst(tgtMob, mHRP, false)
+        end
+    end
+
     if Config.AutoWeaponSkillOnlyCombat ~= false then
-        if not tgtMob or not tgtMob.Parent then return false end
-        local hum = tgtMob:FindFirstChildOfClass("Humanoid")
-        if not hum or hum.Health <= 0 then return false end
-        if CombatEngine.IsBossShielded(tgtMob) then return false end
-        local part = mHRP or tgtMob:FindFirstChild("HumanoidRootPart") or tgtMob:FindFirstChildWhichIsA("BasePart")
-        if part and State.HRP and (part.Position - State.HRP.Position).Magnitude > 38.0 then
+        if not SkillEngine.IsBurstTargetValid(tgtMob, mHRP, false) then
             return false
         end
     end
@@ -13647,10 +14190,16 @@ function CombatEngine.SetHoverStance(enabled)
 end
 
 function CombatEngine.ClearStanceLock()
+    local wasHover = CombatEngine.HoverLockActive == true or CombatEngine.ActiveStanceCF ~= nil
     CombatEngine.ActiveStanceCF = nil
     CombatEngine.ActiveStanceMob = nil
     CombatEngine.LastStanceWritePos = nil
     CombatEngine.SetHoverStance(false)
+    -- Critical Under-Map / RaidLevels void guard: if releasing hover stance while beneath a floor, surface IMMEDIATELY before gravity drops HRP into the void!
+    if wasHover and State.HRP and State.Humanoid and State.Humanoid.Health > 0
+        and (NavEngine.IsUnderCombatMode(Config.MobFarmPositionMode) or workspace:FindFirstChild("RaidLevels") ~= nil) then
+        pcall(NavEngine.SurfaceIfUnderground, 120)
+    end
 end
 
 -- AFK Backup Kill Switch & Distance Override state (Tower of Hell, Abyss, Boss Arenas, and Auto Mobs)
@@ -14524,8 +15073,10 @@ function CombatEngine.EngageTargetMob(mob, opts)
             loopDelay = isKitingTarget and 0.03 or 0.04
         end
     elseif isDodging then
-        CombatEngine.ActiveStanceCF = nil
-        CombatEngine.ActiveStanceMob = nil
+        if not (CombatEngine.HoverLockActive and NavEngine.IsUnderCombatMode(Config.MobFarmPositionMode)) then
+            CombatEngine.ActiveStanceCF = nil
+            CombatEngine.ActiveStanceMob = nil
+        end
     end
 
     return true, loopDelay
@@ -14712,6 +15263,55 @@ RaidEngine = {
     BossCooldownUntil = {},
     BossCooldownWindowStart = {},
     MineYieldActive = false,
+    RaidShopBusy = false,
+    RaidShopNeedsIsland = false,
+    LastRaidShopCycleAt = 0,
+    RaidShopStatusLabel = nil,
+    RaidShopCardLabels = {
+        "Fierce Jade", "Aether Lotus", "Zephyte", "Vanegos", "Vooite", "Fichilliumorite",
+        "Echotite", "Frost Core", "Tetrinite", "Bizzarite", "Kitsunite", "Frost Star",
+    },
+    RaidShopSupplyLabels = {
+        "Weapon Mold", "Armor Mold", "Golem Snack", "Raid Ticket",
+        "Attack Damage Potion II", "Luck Potion II", "Miner Potion II",
+        "Resurrection Stone", "Spins",
+    },
+    RaidShopLabelToId = {
+        -- Silver Cards
+        ["Fierce Jade"] = "FierceJade",
+        ["Aether Lotus"] = "AetherLotus",
+        ["Zephyte"] = "Zephyte",
+        ["Vanegos"] = "Vanegos",
+        ["Vooite"] = "Vooite",
+        ["Fichilliumorite"] = "Fichilliumorite",
+        -- Gold Cards
+        ["Echotite"] = "Echotite",
+        ["Frost Core"] = "FrostCore",
+        ["Tetrinite"] = "Tetrinite",
+        ["Bizzarite"] = "Bizzarite",
+        ["Kitsunite"] = "Kitsunite",
+        ["Frost Star"] = "FrostStar",
+        -- Weekly Supplies
+        ["Weapon Mold"] = "WeaponMold",
+        ["Armor Mold"] = "ArmorMold",
+        ["Golem Snack"] = "GolemSnack",
+        ["Raid Ticket"] = "RaidTicket",
+        ["Attack Damage Potion II"] = "AttackDamagePotion2",
+        ["Luck Potion II"] = "LuckPotion2",
+        ["Miner Potion II"] = "MinerPotion2",
+        ["Resurrection Stone"] = "ResurrectionStone",
+        ["Spins"] = "Spin",
+    },
+    RaidShopIdToLabel = {
+        FierceJade = "Fierce Jade", AetherLotus = "Aether Lotus", Zephyte = "Zephyte",
+        Vanegos = "Vanegos", Vooite = "Vooite", Fichilliumorite = "Fichilliumorite",
+        Echotite = "Echotite", FrostCore = "Frost Core", Tetrinite = "Tetrinite",
+        Bizzarite = "Bizzarite", Kitsunite = "Kitsunite", FrostStar = "Frost Star",
+        WeaponMold = "Weapon Mold", ArmorMold = "Armor Mold", GolemSnack = "Golem Snack",
+        RaidTicket = "Raid Ticket", AttackDamagePotion2 = "Attack Damage Potion II",
+        LuckPotion2 = "Luck Potion II", MinerPotion2 = "Miner Potion II",
+        ResurrectionStone = "Resurrection Stone", Spin = "Spins",
+    },
     RaidPlaceSet = { [84980181568016] = true },
     -- All 38 Abyss Card Weights (Balanced prioritizes highest Attack/DMG + Defense/DR/HP stats)
     CardMeta = {
@@ -16534,22 +17134,23 @@ function RaidEngine.GetSafeRegenSpot()
     }
     local floorHit = workspace:Raycast(hrpPos + Vector3.new(0, 2, 0), Vector3.new(0, -350, 0), floorRp)
     local baseFloorY = (floorHit and floorHit.Position and floorHit.Position.Y) or hrpPos.Y
-    local targetTopY = math.max(hrpPos.Y + 80, baseFloorY + 125)
+    local rl = workspace:FindFirstChild("RaidLevels")
+    local targetTopY = rl and (baseFloorY + 40.0) or math.max(hrpPos.Y + 80, baseFloorY + 125)
     local maxOuterCapY = nil
 
-    -- Compute horizontal retreat coordinates away from the nearest enemy while staying inside current room bounds
+    -- Compute horizontal retreat coordinates away from the nearest enemy while staying strictly over solid floor inside current room bounds
     local safeX, safeZ = hrpPos.X, hrpPos.Z
     local enemyMob = RaidEngine.FindClosestRaidEnemy()
     local eHrp = enemyMob and (enemyMob:FindFirstChild("HumanoidRootPart") or enemyMob:FindFirstChildWhichIsA("BasePart"))
     if eHrp then
         local away = Vector3.new(hrpPos.X - eHrp.Position.X, 0, hrpPos.Z - eHrp.Position.Z)
         local dir = (away.Magnitude > 0.5) and away.Unit or Vector3.new(1, 0, 0)
-        safeX = eHrp.Position.X + dir.X * 135
-        safeZ = eHrp.Position.Z + dir.Z * 135
+        local horizRetreat = rl and 24.0 or 135.0
+        safeX = (rl and hrpPos.X or eHrp.Position.X) + dir.X * horizRetreat
+        safeZ = (rl and hrpPos.Z or eHrp.Position.Z) + dir.Z * horizRetreat
     end
 
-    -- Scan current RaidLevels room walls/shell so player rises well above arena walls/inner ceiling while staying inside outer seal shell
-    local rl = workspace:FindFirstChild("RaidLevels")
+    -- Scan current RaidLevels room walls/shell so player rises safely above mobs while staying inside the room's walkable floor & ceiling!
     if rl then
         local bestRoom, bestDist, bestCF, bestSz = nil, 650, nil, nil
         for _, rm in ipairs(rl:GetChildren()) do
@@ -16568,31 +17169,38 @@ function RaidEngine.GetSafeRegenSpot()
         end
         if bestRoom then
             if bestCF and bestSz then
-                local marginX = math.max(30, math.min(bestSz.X * 0.42, 135))
-                local marginZ = math.max(30, math.min(bestSz.Z * 0.42, 135))
+                local marginX = math.max(12, math.min(bestSz.X * 0.34, 65))
+                local marginZ = math.max(12, math.min(bestSz.Z * 0.34, 65))
                 safeX = math.clamp(safeX, bestCF.Position.X - marginX, bestCF.Position.X + marginX)
                 safeZ = math.clamp(safeZ, bestCF.Position.Z - marginZ, bestCF.Position.Z + marginZ)
             end
-            local maxWallTopY = -math.huge
             for _, d in ipairs(bestRoom:GetDescendants()) do
                 if d:IsA("BasePart") then
                     local nm = d.Name
                     local pNm = d.Parent and d.Parent.Name or ""
                     if nm:find("Seal", 1, true) or pNm:find("Seal", 1, true) or nm:find("ShaftCap", 1, true) then
                         local sy = d.Position.Y - (d.Size.Y * 0.5)
-                        if sy > baseFloorY + 60 and (not maxOuterCapY or sy < maxOuterCapY) then
+                        if sy > baseFloorY + 24 and (not maxOuterCapY or sy < maxOuterCapY) then
                             maxOuterCapY = sy
-                        end
-                    elseif nm:find("Wall", 1, true) or pNm:find("Wall", 1, true) or pNm == "InvisibleWalls" then
-                        local ty = d.Position.Y + (d.Size.Y * 0.5)
-                        if ty > maxWallTopY and ty < baseFloorY + 260 then
-                            maxWallTopY = ty
                         end
                     end
                 end
             end
-            if maxWallTopY > -math.huge then
-                targetTopY = math.max(targetTopY, maxWallTopY + 38.0)
+            -- Verify solid arena floor exists directly underneath (safeX, safeZ) so TouchSolidGroundBriefly NEVER drops into the void!
+            local underSafe = NavEngine and NavEngine.RaycastSolidFloor
+                and NavEngine.RaycastSolidFloor(Vector3.new(safeX, baseFloorY + 18.0, safeZ), Vector3.new(0, -45.0, 0))
+            if not underSafe then
+                local underCur = NavEngine and NavEngine.RaycastSolidFloor
+                    and NavEngine.RaycastSolidFloor(Vector3.new(hrpPos.X, baseFloorY + 18.0, hrpPos.Z), Vector3.new(0, -45.0, 0))
+                if underCur then
+                    safeX, safeZ = hrpPos.X, hrpPos.Z
+                elseif NavEngine and NavEngine.GetRaidRoomSafeFloorPos then
+                    local roomFloor = select(1, NavEngine.GetRaidRoomSafeFloorPos(hrpPos))
+                    if roomFloor then
+                        safeX, safeZ = roomFloor.X, roomFloor.Z
+                        baseFloorY = roomFloor.Y - ((NavEngine.GetCharacterStandOffset and NavEngine.GetCharacterStandOffset()) or 3.1)
+                    end
+                end
             end
         end
     else
@@ -16633,12 +17241,12 @@ function RaidEngine.GetSafeRegenSpot()
         end
     end
 
-    -- Apply outer ceiling clamp LAST so hrpPos.Y + 55 can NEVER push the player above a solid Boss Arena roof!
-    local safeY = math.max(targetTopY, hrpPos.Y + 55)
+    -- Apply outer ceiling clamp LAST so safeY never pushes above a solid roof or Tower ceiling!
+    local safeY = rl and math.max(targetTopY, baseFloorY + 36.0) or math.max(targetTopY, hrpPos.Y + 55)
     if maxOuterCapY then
         safeY = math.min(safeY, maxOuterCapY - 8.0)
     end
-    safeY = math.max(safeY, baseFloorY + 28.0)
+    safeY = math.max(safeY, baseFloorY + (rl and 24.0 or 28.0))
     return CFrame.new(safeX, safeY, safeZ), false
 end
 
@@ -16930,9 +17538,17 @@ function RaidEngine.RunPreRunIslandMaintenance(forceNow)
 
     local hasPass = ForgeEngine and type(ForgeEngine.HasSellAnywherePass) == "function" and ForgeEngine.HasSellAnywherePass()
     local needRunes = false
+    local runesStillLoading = false
     if Config.AutoSellRunes and State.RuneEngine and type(State.RuneEngine.BuildSellRuneBasket) == "function" then
-        local _, sellCnt = State.RuneEngine.BuildSellRuneBasket()
-        needRunes = ((sellCnt or 0) > 0)
+        if not State.RuneEngine.RunesModuleLoaded and type(State.RuneEngine.BuildRuneSellCatalog) == "function" then
+            pcall(State.RuneEngine.BuildRuneSellCatalog)
+        end
+        if not State.RuneEngine.RunesModuleLoaded then
+            runesStillLoading = true
+        else
+            local _, sellCnt = State.RuneEngine.BuildSellRuneBasket()
+            needRunes = ((sellCnt or 0) > 0)
+        end
     end
     local needDepot = false
     if Config.AutoDepotOres and State.VaultEngine and type(State.VaultEngine.BuildDepotPlan) == "function" then
@@ -16947,14 +17563,14 @@ function RaidEngine.RunPreRunIslandMaintenance(forceNow)
         end
     end
     local needSellOres = false
-    if Config.AutoSellMenuEnabled and AutoSellEngine and type(AutoSellEngine.BuildSellPlan) == "function" then
+    if Config.AutoSellMenuEnabled and State.AutoSellEngine and type(State.AutoSellEngine.BuildSellPlan) == "function" then
         local bagOk = true
         if Config.AutoSellOnlyWhenBagFull and ForgeEngine and type(ForgeEngine.GetStashCapacityStatus) == "function" then
             local _, _, isFull = ForgeEngine.GetStashCapacityStatus()
             bagOk = (isFull == true)
         end
         if bagOk then
-            local sPlan = AutoSellEngine.BuildSellPlan()
+            local sPlan = State.AutoSellEngine.BuildSellPlan()
             needSellOres = (sPlan ~= nil and next(sPlan.basket) ~= nil)
         end
     end
@@ -16966,13 +17582,18 @@ function RaidEngine.RunPreRunIslandMaintenance(forceNow)
     end
 
     if not (needRunes or needDepot or needSellOres or needMobLoot) then
-        RaidEngine.LastPreRunMaintAt = nowM
+        if not runesStillLoading then
+            RaidEngine.LastPreRunMaintAt = nowM
+            RaidEngine._PreRunRuneFails = 0
+        end
         return false
     end
 
     RaidEngine._InPreRunMaint = true
     local didWork = false
     local streamedOk = true
+    local runeSoldOk = not needRunes
+    local oresSoldOk = not needSellOres
     pcall(function()
         -- StreamingEnabled guard: if any Stage 1 job needs Greedy Cey or VaultKeeper and they are streamed out, warp to Town Hall first!
         local prox = workspace:FindFirstChild("Proximity")
@@ -16985,6 +17606,9 @@ function RaidEngine.RunPreRunIslandMaintenance(forceNow)
             for _, wpName in ipairs({ "Town Hall", "Village", "Forger's Village", "Forgers Village" }) do
                 local okW, warped = pcall(TeleportEngine.TeleportToWaypoint, wpName)
                 if okW and warped then
+                    if type(TeleportEngine.WaitForWaypointSettlement) == "function" then
+                        pcall(TeleportEngine.WaitForWaypointSettlement, 4.5)
+                    end
                     local waitUntil = os.clock() + 3.0
                     while os.clock() < waitUntil and ScriptRunning do
                         prox = workspace:FindFirstChild("Proximity")
@@ -17003,36 +17627,66 @@ function RaidEngine.RunPreRunIslandMaintenance(forceNow)
             end
         end
 
-        -- 1a. Auto Sell Runes (if enabled and unkept runes exist)
+        -- 1a. Auto Sell Runes (if enabled and unkept runes exist; retry once after 0.35s settle if transient fail)
         if needRunes and State.RuneEngine and type(State.RuneEngine.SellUnkeptRunes) == "function" then
             RaidEngine.StatusText = "Pre-Run Prep: Selling Unkept Runes..."
-            local _, okR = pcall(State.RuneEngine.SellUnkeptRunes, false, false, true)
-            if okR then didWork = true end
+            local okCallR, cntR, soldR = pcall(State.RuneEngine.SellUnkeptRunes, false, false, true)
+            if okCallR and soldR == true then
+                didWork = true
+                runeSoldOk = true
+            else
+                task.wait(0.35)
+                local okCallR2, cntR2, soldR2 = pcall(State.RuneEngine.SellUnkeptRunes, false, false, true)
+                if okCallR2 and (soldR2 == true or (tonumber(cntR2) or 0) == 0) then
+                    if soldR2 == true then didWork = true end
+                    runeSoldOk = true
+                end
+            end
         end
         -- 1b. Auto Depot Ores into Vault (if enabled & bag condition met & room available)
         if needDepot and State.VaultEngine and type(State.VaultEngine.RunDepositCycle) == "function" then
             RaidEngine.StatusText = "Pre-Run Prep: Depoting Ores to Vault..."
-            local _, okV = pcall(State.VaultEngine.RunDepositCycle, false, true)
-            if okV then didWork = true end
+            local okCallV, cntV, depV = pcall(State.VaultEngine.RunDepositCycle, false, true)
+            if okCallV and (depV == true or (tonumber(cntV) or 0) > 0) then didWork = true end
         end
-        -- 1c. Auto Sell Ores (if enabled & bag condition met & sellable ores exist)
-        if needSellOres and AutoSellEngine and type(AutoSellEngine.RunSellCycle) == "function" then
+        -- 1c. Auto Sell Ores (if enabled & bag condition met & sellable ores exist; retry once after 0.35s settle if transient fail)
+        if needSellOres and State.AutoSellEngine and type(State.AutoSellEngine.RunSellCycle) == "function" then
             RaidEngine.StatusText = "Pre-Run Prep: Selling Ores..."
-            local _, okS = pcall(AutoSellEngine.RunSellCycle, false, true)
-            if okS then didWork = true end
+            local okCallS, cntS, soldS = pcall(State.AutoSellEngine.RunSellCycle, false, true)
+            if okCallS and (soldS == true or (tonumber(cntS) or 0) > 0) then
+                didWork = true
+                oresSoldOk = true
+            else
+                task.wait(0.35)
+                local okCallS2, cntS2, soldS2 = pcall(State.AutoSellEngine.RunSellCycle, false, true)
+                if okCallS2 and (soldS2 == true or (tonumber(cntS2) or 0) == 0) then
+                    if soldS2 == true then didWork = true end
+                    oresSoldOk = true
+                end
+            end
         end
         -- 1d. Auto Sell Mob Loot when Bag Full (if enabled and bag is full)
         if needMobLoot and ForgeEngine and type(ForgeEngine.SellAllMobLootExceptBlacklist) == "function" and not State.SellingMobLoot then
             RaidEngine.StatusText = "Pre-Run Prep: Selling Mob Loot..."
             State.SellingMobLoot = true
-            local okM, uSold = pcall(ForgeEngine.SellAllMobLootExceptBlacklist)
+            local okM, uSold, _, mSoldOk = pcall(ForgeEngine.SellAllMobLootExceptBlacklist)
             State.SellingMobLoot = false
-            if okM and (tonumber(uSold) or 0) > 0 then didWork = true end
+            if okM and (mSoldOk == true or (tonumber(uSold) or 0) > 0) then didWork = true end
         end
     end)
     RaidEngine._InPreRunMaint = false
-    if streamedOk or didWork then
-        RaidEngine.LastPreRunMaintAt = os.clock()
+    if runeSoldOk and oresSoldOk then
+        RaidEngine._PreRunRuneFails = 0
+        if (streamedOk or didWork) and not runesStillLoading then
+            RaidEngine.LastPreRunMaintAt = os.clock()
+        end
+    else
+        -- Don't silently lock out Stage 1 for 25s if 1a (Runes) or 1c (Ores) had a transient fail (allow up to 3 quick retries!)
+        RaidEngine._PreRunRuneFails = (RaidEngine._PreRunRuneFails or 0) + 1
+        if RaidEngine._PreRunRuneFails >= 3 then
+            RaidEngine._PreRunRuneFails = 0
+            RaidEngine.LastPreRunMaintAt = os.clock()
+        end
     end
     return didWork
 end
@@ -17254,9 +17908,19 @@ function RaidEngine.CreateAndStartParty(mode, tier, activateNow, isAuto)
     end
 
     if isDungeonMode then
+        -- Stage 0: Wait for Replica PlayerData (Inventory) to sync after leaving a Dungeon before running Stage 1 & re-queueing Matchmaking!
+        ResolvePlayerData()
+        local pdDung = State.PlayerData and State.PlayerData.Data
+        if type(pdDung) ~= "table" or type(pdDung.Inventory) ~= "table" then
+            return false, "Syncing PlayerData before Dungeon..."
+        end
         local gateState, gateMsg = runPreRunHealthPotGate()
         if gateState == "wait" or gateState == "stop" then
             return false, gateMsg
+        end
+        -- If Auto-Sell Runes still has unkept runes queued on the island (e.g. transient retry), wait briefly before launching MatchmakingSearch
+        if Config.AutoSellRunes and (RaidEngine._PreRunRuneFails or 0) > 0 and (RaidEngine._PreRunRuneFails or 0) < 3 then
+            return false, "Pre-Run Prep: Retrying Auto-Sell Runes..."
         end
         local squadSize = math.clamp(math.floor(tonumber(Config.DungeonSquadSize) or 1), 1, 4)
         -- Refresh MatchmakingService state (works from Island 3/4 directly without needing a physical gate pad!)
@@ -17412,12 +18076,23 @@ function RaidEngine.CreateAndStartParty(mode, tier, activateNow, isAuto)
     RaidEngine.StrandedSince = nil
 
     if mode == "Tower Of Hell" and RaidEngine.GetRaidTicketCount() <= 0 then
+        -- Even when a Tower Of Hell session ends with 0 tickets left, ALWAYS run Stage 1 (Sell Runes -> Depot Ores -> Sell Ores -> Mob Loot)
+        -- and Stage 2 (Potions when not mining) in sync so Auto-Sell Runes & Potions never stall until Auto Raid is turned off!
+        RaidEngine.RunPreRunIslandMaintenance(false)
+        if not (Config.AutoMine and Config.AutoMineYieldToBoss) then
+            local gateState, gateMsg = runPreRunHealthPotGate()
+            if gateState == "wait" or gateState == "stop" then
+                return false, gateMsg
+            end
+        end
         return false, "No Raid Tickets (0) — farm Asura first"
     end
 
     local bossInfo = RaidEngine.GetBossWindowInfo(mode)
     if bossInfo and bossInfo.alreadyKilled then
-        -- If not yielding to AutoMine, pre-restock Health Potions during Asura cooldown so we're ready on spawn
+        -- Always allow Stage 1 Bag Maintenance (Auto-Sell Runes / Depot Ores / Sell Ores / Mob Loot) during boss cooldowns!
+        RaidEngine.RunPreRunIslandMaintenance(false)
+        -- If not yielding to AutoMine, pre-restock Health & Damage Potions during Asura cooldown so we're ready on spawn
         if not (Config.AutoMine and Config.AutoMineYieldToBoss) then
             local gateState, gateMsg = runPreRunHealthPotGate()
             if gateState == "wait" or gateState == "stop" then
@@ -17707,6 +18382,9 @@ do
             end
             CombatEngine.ClearStanceLock()
             CombatEngine.LastEngagedMob = nil
+            if State.PotionEngine and type(State.PotionEngine.ReleaseAirDrink) == "function" then
+                pcall(State.PotionEngine.ReleaseAirDrink, true)
+            end
             if RaidEngine.SkyAnchorCF or RaidEngine.SafeRegenCF then
                 RaidEngine.SkyAnchorCF = nil
                 RaidEngine.SafeRegenCF = nil
@@ -17788,6 +18466,15 @@ do
             RaidEngine.LastPreRunMaintAt = 0
             RaidEngine.AsuraState = "IDLE"
             RaidEngine.ClearHealAnchor(true)
+            if State.PotionEngine and type(State.PotionEngine.ReleaseAirDrink) == "function" then
+                pcall(State.PotionEngine.ReleaseAirDrink, true)
+            end
+            if SkillEngine then
+                SkillEngine.BurstActive = false
+                SkillEngine.CastingSlot = nil
+                SkillEngine.CastingUntil = 0
+                SkillEngine.BurstPhaseText = nil
+            end
             CombatEngine.ClearStanceLock()
             local noRetry = type(data) == "table" and type(data.Summary) == "table" and data.Summary.NoRetry
             if noRetry then
@@ -17886,6 +18573,16 @@ do
                     -- Overworld Boss Arenas (Asura's Incarnate / Golem / Skeleton King) handle return & next-target routing via RaidEngine main loop;
                     -- NEVER flip AutoAsuraTowerSpending prematurely at 1 ticket or invoke RaidGoToIsland from an overworld boss kill!
                     return
+                end
+                -- Tower Of Hell Raid Shop Auto-Refresh & Buy check right after a Tower run ends (before voting Retry)
+                if (isTowerEnd or inTowerPlace) and (not isDungeonEnd) and (not isRerollRestart) and Config.AutoRaidShop and type(RaidEngine.RunRaidShopCycle) == "function" then
+                    if RaidEngine.ShouldTriggerAutoRaidShop() then
+                        pcall(RaidEngine.RunRaidShopCycle, true, false)
+                        if RaidEngine.RaidShopNeedsIsland and Config.AutoRaidShopReturnFromTower and Config.AutoExecOnTeleport and Remotes.RaidGoToIsland then
+                            needIslandRestock = true
+                            restockSummary = "Raid Shop Free Refreshes Capped (2/2)"
+                        end
+                    end
                 end
                 if (isTowerEnd or inTowerPlace) and (not isDungeonEnd) and (not isRerollRestart) and (Config.AutoAsuraToTower or Config.MultiWorldTicketFarm) then
                     local tCount, tReady = RaidEngine.GetRaidTicketCount()
@@ -18033,6 +18730,24 @@ do
             RaidEngine.CurrentWave = 0
             RaidEngine.CurrentFloor = 0
             RaidEngine.PendingAbyssLeave = false
+            RaidEngine.ClearHealAnchor(true)
+            if State.PotionEngine and type(State.PotionEngine.ReleaseAirDrink) == "function" then
+                pcall(State.PotionEngine.ReleaseAirDrink, true)
+            end
+            if SkillEngine then
+                SkillEngine.BurstActive = false
+                SkillEngine.CastingSlot = nil
+                SkillEngine.CastingUntil = 0
+                SkillEngine.BurstPhaseText = nil
+            end
+            if CombatEngine then
+                CombatEngine.RubberbandPauseUntil = 0
+                CombatEngine.DodgeUntil = 0
+                CombatEngine.HoldAttackUntil = 0
+                CombatEngine.IsParrying = false
+                CombatEngine.ParryHoldUntil = 0
+                CombatEngine.ClearStanceLock()
+            end
             RaidEngine.AbyssCardRerollPending = false
             RaidEngine.AbyssWantedCardFoundThisRun = false
             RaidEngine.LastMidFloorLeaveFloor = 0
@@ -18129,6 +18844,14 @@ trackConn(RunService.Heartbeat:Connect(function()
             if State.Humanoid then
                 State.Humanoid.AutoRotate = true
             end
+        end
+    end
+    -- Lightweight RaidLevels void-fall catch: intercepts accidental void drops in Tower Of Hell / Abyss before FallenPartsDestroyHeight!
+    if workspace:FindFirstChild("RaidLevels") ~= nil and State.HRP and State.Humanoid and State.Humanoid.Health > 0 then
+        local velY = State.HRP.AssemblyLinearVelocity and State.HRP.AssemblyLinearVelocity.Y or 0
+        local voidDangerY = (workspace.FallenPartsDestroyHeight or -500) + 145
+        if velY < -42 or State.HRP.Position.Y <= voidDangerY then
+            pcall(NavEngine.PreventRaidVoidFall)
         end
     end
 end))
@@ -18249,6 +18972,9 @@ function RaidEngine.StepAsuraBossArena(activeArena)
             -- Once anchored in the sky, STAY strictly anchored (never unanchor/re-rise every tick!) until HP >= resumeHp
             if not RaidEngine.SkyAnchorCF then
                 local riseDist = (safeCF.Position - State.HRP.Position).Magnitude
+                local startRiseY = State.HRP.Position.Y
+                local riseInterrupted = false
+                local reachedSafe = (riseDist <= 4.0)
                 if riseDist > 4.0 then
                     State.Humanoid.AutoRotate = true
                     if State.HRP.Anchored then State.HRP.Anchored = false end
@@ -18256,7 +18982,6 @@ function RaidEngine.StepAsuraBossArena(activeArena)
                     local riseStart = os.clock()
                     local curP = State.HRP.Position
                     local prevRisePos = curP
-                    local reachedSafe = false
                     while ScriptRunning and State.HRP and (os.clock() - riseStart) < 4.5 do
                         local dt = RunService.Heartbeat:Wait()
                         if not State.HRP or not Config.AutoRaid or not Config.RaidLowHpFallback or not RaidEngine.RecoveringHP or RaidEngine.IsEnded then break end
@@ -18267,6 +18992,7 @@ function RaidEngine.StepAsuraBossArena(activeArena)
                         end
                         local actualP = State.HRP.Position
                         if (actualP - prevRisePos).Magnitude > 9.0 then
+                            riseInterrupted = true
                             CombatEngine.RubberbandPauseUntil = os.clock() + 0.65
                             break
                         end
@@ -18298,16 +19024,24 @@ function RaidEngine.StepAsuraBossArena(activeArena)
                 end
                 if State.HRP then
                     local remToSafe = (safeCF.Position - State.HRP.Position).Magnitude
-                    local anchorCF = (remToSafe <= 3.5) and safeCF or (CFrame.new(State.HRP.Position) * safeCF.Rotation)
-                    -- Lock SkyAnchorCF once we're safely elevated in the sky (within 14 studs of target height)
-                    if remToSafe <= 14.0 or State.HRP.Position.Y >= (safeCF.Position.Y - 14.0) then
+                    local safelyElevated = (not riseInterrupted) and (reachedSafe or remToSafe <= 14.0 or State.HRP.Position.Y >= (safeCF.Position.Y - 14.0) or State.HRP.Position.Y >= (startRiseY + 14.0))
+                    if safelyElevated then
+                        local anchorCF = (remToSafe <= 3.5) and safeCF or (CFrame.new(State.HRP.Position) * safeCF.Rotation)
                         RaidEngine.SkyAnchorCF = anchorCF
+                        State.Humanoid.AutoRotate = false
+                        State.HRP.CFrame = anchorCF
+                        State.HRP.Anchored = true
+                        State.HRP.AssemblyLinearVelocity = Vector3.zero
+                        State.HRP.AssemblyAngularVelocity = Vector3.zero
+                    else
+                        -- Rise was rubberbanded/interrupted near ground level: NEVER freeze anchored at mob height!
+                        if State.HRP.Anchored then State.HRP.Anchored = false end
+                        if State.Humanoid then State.Humanoid.AutoRotate = true end
+                        if not Config.Noclip and not NavEngine.IsGliding then pcall(NavEngine.RestoreCharacterPhysics) end
+                        pcall(NavEngine.SurfaceIfUnderground, 120)
+                        RaidEngine.SafeRegenCF = nil
+                        return 0.12
                     end
-                    State.Humanoid.AutoRotate = false
-                    State.HRP.CFrame = anchorCF
-                    State.HRP.Anchored = true
-                    State.HRP.AssemblyLinearVelocity = Vector3.zero
-                    State.HRP.AssemblyAngularVelocity = Vector3.zero
                 end
             else
                 if not Config.AutoRaid or not Config.RaidLowHpFallback or not RaidEngine.RecoveringHP or RaidEngine.IsEnded then
@@ -20261,8 +20995,8 @@ function RaidEngine.StepLionPuzzleDefense(stepNum, prog)
 end
 
 -- Helper: drink Miner / Luck Potions in Eclipse Temple (strictly scoped to AutoDungeon!)
--- Matches Mining tab's expire-first logic: waits until ALL enabled mining/luck buffs expire (<= 3s),
--- then rises into safe mid-air ONCE, drinks 1 of each enabled potion together, and returns to mining!
+-- Checks EACH enabled buff family independently (so a long-stacked 60m Luck Potion II NEVER blocks drinking an expired 5m Miner Potion II!),
+-- then rises into safe mid-air ONCE, drinks every currently expired enabled potion together, and returns to mining!
 function RaidEngine.UseDungeonMiningPotions()
     if not Config.AutoDungeon or not State.HRP or not State.Humanoid or State.Humanoid.Health <= 0 then return false end
     local PE = State.PotionEngine
@@ -20270,14 +21004,8 @@ function RaidEngine.UseDungeonMiningPotions()
     local prox = workspace:FindFirstChild("Proximity")
     local pd = State.PlayerData or ResolvePlayerData()
     local curGold = (pd and pd.Data and tonumber(pd.Data.Gold)) or 0
-    local stashHasRoom = true
-    if ForgeEngine and type(ForgeEngine.GetStashCapacityStatus) == "function" then
-        local okCap, used, cap, isFull = pcall(ForgeEngine.GetStashCapacityStatus)
-        if okCap and (isFull or (type(used) == "number" and type(cap) == "number" and cap > 0 and used >= cap)) then
-            stashHasRoom = false
-        end
-    end
-    local canRestockTier2 = Config.DungeonAutoBuyPotions == true and prox ~= nil and stashHasRoom
+    -- Potions do NOT consume Stash capacity (verified via ProximityController.Purchase:185)
+    local canRestockTier2 = Config.DungeonAutoBuyPotions == true and prox ~= nil
     local families = {}
     if Config.DungeonAutoUseMiningPots then
         -- When Greedy Cey sells MinerPotion2 and we can buy it, never burn leftover Tier-I MinerPotion1 (blocks Tier-II restock!)
@@ -20296,8 +21024,7 @@ function RaidEngine.UseDungeonMiningPotions()
     end
     if #families == 0 then return false end
 
-    -- Wait until ALL enabled mining/luck buffs have expired (<= 3.0s) before drinking again!
-    local anyStillActive = false
+    -- Check each enabled family independently: drink ANY enabled buff family whose timer is <= 3.0s!
     local now = os.clock()
     local pendingIds = {}
     for _, ids in ipairs(families) do
@@ -20305,9 +21032,7 @@ function RaidEngine.UseDungeonMiningPotions()
         for _, id in ipairs(ids) do
             activeRem = math.max(activeRem, PE.GetActiveRemaining(id))
         end
-        if activeRem > 3.0 then
-            anyStillActive = true
-        else
+        if activeRem <= 3.0 then
             for _, id in ipairs(ids) do
                 if PE.GetOwnedCount(id) > 0 and (now - (PE.LastUseAttempt[id] or 0)) >= 10.0 then
                     table.insert(pendingIds, id)
@@ -20316,7 +21041,7 @@ function RaidEngine.UseDungeonMiningPotions()
             end
         end
     end
-    if anyStillActive or #pendingIds == 0 then return false end
+    if #pendingIds == 0 then return false end
 
     State.UsingPotionCycle = true
     local drankAny = false
@@ -20333,6 +21058,9 @@ function RaidEngine.UseDungeonMiningPotions()
                 task.wait(0.24)
             end
         end
+        if (drankAny or liftedIntoAir) and type(PE.RestoreFarmingTool) == "function" then
+            PE.RestoreFarmingTool(true)
+        end
         if liftedIntoAir and type(PE.ReleaseAirDrink) == "function" then
             PE.ReleaseAirDrink(true)
             liftedIntoAir = false
@@ -20346,8 +21074,8 @@ function RaidEngine.UseDungeonMiningPotions()
     return drankAny
 end
 
--- Returns true ONLY when an enabled Dungeon potion is actually empty (0 owned) AND (for buff potions) ALL enabled buffs have expired (<= 5s)!
--- Prevents frequent Greedy Cey trips while potions are still in stock or buffs are still active.
+-- Returns true when ANY enabled Dungeon potion family is BOTH empty (0 owned) AND expired (<= 5s)!
+-- Checks each family independently so a 60m Luck Potion II never blocks restocking an empty/expired 5m Miner Potion II.
 function RaidEngine.NeedsDungeonCeyRestock(caveMiningOnly)
     if not Config.AutoDungeon or not Config.DungeonAutoBuyPotions then return false end
     if os.clock() < (RaidEngine.DungeonCeyRetryAt or 0) then return false end
@@ -20355,13 +21083,6 @@ function RaidEngine.NeedsDungeonCeyRestock(caveMiningOnly)
     if not PE or not Remotes.Purchase then return false end
     local prox = workspace:FindFirstChild("Proximity")
     if not prox then return false end
-    -- Never walk to Greedy Cey to buy potions if stash is completely full (prevents rock <-> Greedy Cey tug-of-war!)
-    if ForgeEngine and type(ForgeEngine.GetStashCapacityStatus) == "function" then
-        local okCap, used, cap, isFull = pcall(ForgeEngine.GetStashCapacityStatus)
-        if okCap and (isFull or (type(used) == "number" and type(cap) == "number" and cap > 0 and used >= cap)) then
-            return false
-        end
-    end
     local pd = State.PlayerData or ResolvePlayerData()
     local curGold = (pd and pd.Data and tonumber(pd.Data.Gold)) or 0
     if curGold < 250 then return false end
@@ -20370,28 +21091,23 @@ function RaidEngine.NeedsDungeonCeyRestock(caveMiningOnly)
     if Config.DungeonAutoUseHealthPots and curGold >= 2500 and prox:FindFirstChild("HealthPotion3") and (PE.GetOwnedCount("HealthPotion3") or 0) <= 0 then
         return true
     end
-    -- Buff Potions (Mining II / Luck II / Damage II): only restock once ALL relevant enabled buff potions have expired (<= 5s) AND at least one top-tier potion is at 0 owned
-    local anyBuffActive = false
-    local anyBuffEmpty = false
-    if Config.DungeonAutoUseMiningPots and prox:FindFirstChild("MinerPotion2") then
+    -- Buff Potions (Mining II / Luck II / Damage II): trigger per-family as soon as that family is BOTH 0 owned AND expired (<= 5s)
+    if Config.DungeonAutoUseMiningPots and curGold >= 2000 and prox:FindFirstChild("MinerPotion2") then
         local rem = math.max(PE.GetActiveRemaining("MinerPotion2"), PE.GetActiveRemaining("MinerPotion1"))
         local own = PE.GetOwnedCount("MinerPotion2") or 0
-        if rem > 5.0 then anyBuffActive = true end
-        if own <= 0 and curGold >= 2000 then anyBuffEmpty = true end
+        if own <= 0 and rem <= 5.0 then return true end
     end
-    if Config.DungeonAutoUseLuckPots and prox:FindFirstChild("LuckPotion2") then
+    if Config.DungeonAutoUseLuckPots and curGold >= 1400 and prox:FindFirstChild("LuckPotion2") then
         local rem = math.max(PE.GetActiveRemaining("LuckPotion2"), PE.GetActiveRemaining("LuckPotion1"))
         local own = PE.GetOwnedCount("LuckPotion2") or 0
-        if rem > 5.0 then anyBuffActive = true end
-        if own <= 0 and curGold >= 1400 then anyBuffEmpty = true end
+        if own <= 0 and rem <= 5.0 then return true end
     end
-    if (not skipDamage) and Config.DungeonAutoUseDamagePots and prox:FindFirstChild("AttackDamagePotion2") then
+    if (not skipDamage) and Config.DungeonAutoUseDamagePots and curGold >= 1000 and prox:FindFirstChild("AttackDamagePotion2") then
         local rem = PE.GetActiveDamageBuffRemaining()
         local own = PE.GetOwnedCount("AttackDamagePotion2") or 0
-        if rem > 5.0 then anyBuffActive = true end
-        if own <= 0 and curGold >= 1000 then anyBuffEmpty = true end
+        if own <= 0 and rem <= 5.0 then return true end
     end
-    return anyBuffEmpty and (not anyBuffActive)
+    return false
 end
 
 -- Helper: top up enabled Health / Damage / Mining / Luck potions directly at Greedy Cey's Potion Stand inside Eclipse Temple Step 9!
@@ -20567,10 +21283,10 @@ end
 
 -- Helper: returns (oreList, oreSet) of all sellable Eclipse Rock & Moon Stone ores across Tiers 1-4 (rarest T4 ores first, excludes non-ore materials like Eclipse Stone!)
 function RaidEngine.GetDungeonSellableOresList()
-    if AutoSellEngine and type(AutoSellEngine.BuildCatalog) == "function" then
-        AutoSellEngine.BuildCatalog(false)
+    if State.AutoSellEngine and type(State.AutoSellEngine.BuildCatalog) == "function" then
+        State.AutoSellEngine.BuildCatalog(false)
     end
-    local oreByName = AutoSellEngine and AutoSellEngine.OreByName or nil
+    local oreByName = State.AutoSellEngine and State.AutoSellEngine.OreByName or nil
     local list, set = {}, {}
     local function addOre(nm)
         if type(nm) ~= "string" then return end
@@ -20627,8 +21343,8 @@ function RaidEngine.GetDungeonKeepOreSet()
     local raw = Config.DungeonKeepOres
     local function addKeep(nm)
         if type(nm) ~= "string" then return end
-        local resolved = (AutoSellEngine and type(AutoSellEngine.ResolveOreName) == "function")
-            and AutoSellEngine.ResolveOreName(nm)
+        local resolved = (State.AutoSellEngine and type(State.AutoSellEngine.ResolveOreName) == "function")
+            and State.AutoSellEngine.ResolveOreName(nm)
             or nm
         local cleaned = tostring(resolved or nm):match("^%s*(.-)%s*$")
         if cleaned and cleaned ~= "" and cleaned ~= "None" then
@@ -20653,8 +21369,8 @@ end
 -- Computes Dungeon Auto-Sell plan ("Keep Selected, Sell The Rest") without mutating inventory.
 -- Same safety guarantees as AutoSellEngine.BuildSellPlan: Favorites & Forge Blacklist are ALWAYS protected!
 function RaidEngine.BuildDungeonSellPlan()
-    if AutoSellEngine and type(AutoSellEngine.BuildCatalog) == "function" then
-        AutoSellEngine.BuildCatalog(false)
+    if State.AutoSellEngine and type(State.AutoSellEngine.BuildCatalog) == "function" then
+        State.AutoSellEngine.BuildCatalog(false)
     end
     ResolvePlayerData()
     local data = State.PlayerData and State.PlayerData.Data
@@ -20706,8 +21422,8 @@ function RaidEngine.BuildDungeonSellPlan()
 
     -- Optional extended scope: also include non-dungeon ores matched by main Selling tab Rarity/Keep rules (never blindly wipes un-favorited rare island ores!)
     if (scope == "Dungeon Ores + Selling Tab Rules" or scope == "All Ores in Bag")
-        and AutoSellEngine and type(AutoSellEngine.BuildSellPlan) == "function" then
-        local mainPlan = AutoSellEngine.BuildSellPlan()
+        and State.AutoSellEngine and type(State.AutoSellEngine.BuildSellPlan) == "function" then
+        local mainPlan = State.AutoSellEngine.BuildSellPlan()
         if mainPlan and type(mainPlan.basket) == "table" then
             for oreName, sellQty in pairs(mainPlan.basket) do
                 if type(sellQty) == "number" and sellQty > 0 and not dSet[oreName] and not plan.basket[oreName] then
@@ -20832,10 +21548,14 @@ function RaidEngine.TrySellOresAtDungeonCey(forceSell)
         RaidEngine.DungeonSellConsecFails = 0
         RaidEngine.DungeonSellFailUntil = 0
         RaidEngine.TotalDungeonOresSold = (RaidEngine.TotalDungeonOresSold or 0) + (plan.oreUnits or 0)
-        if AutoSellEngine then
-            AutoSellEngine.TotalOresSold = (AutoSellEngine.TotalOresSold or 0) + (plan.oreUnits or 0)
+        if State.AutoSellEngine then
+            State.AutoSellEngine.TotalOresSold = (State.AutoSellEngine.TotalOresSold or 0) + (plan.oreUnits or 0)
         end
         RaidEngine.Notify("Dungeon Auto-Sell", string.format("Sold %d unkept ore(s) (%d types)!", plan.oreUnits or 0, plan.oreTypes or 0), 3.0)
+        -- Already at Greedy Cey (or own Sell Anywhere): immediately chain Auto-Sell Runes so dungeon runes sell in lockstep with ores!
+        if Config.AutoSellRunes and State.RuneEngine and type(State.RuneEngine.SellUnkeptRunes) == "function" then
+            pcall(State.RuneEngine.SellUnkeptRunes, true, false, true)
+        end
     else
         -- Escalating failure backoff prevents rock <-> Greedy Cey tug-of-war if sell cannot complete
         local fails = (RaidEngine.DungeonSellConsecFails or 0) + 1
@@ -20847,6 +21567,61 @@ function RaidEngine.TrySellOresAtDungeonCey(forceSell)
     end
     RaidEngine.UpdateDungeonSellSummaryUI()
     return soldOk
+end
+
+-- Helper: auto-sell unkept runes inside Eclipse Temple (instant anywhere with Sell Anywhere pass, or at Step 9 Greedy Cey without pass!)
+function RaidEngine.TrySellRunesAtDungeonCey(forceSell)
+    if not forceSell and Config.AutoSellRunes ~= true then return false end
+    if not State.HRP or not State.Humanoid or State.Humanoid.Health <= 0 or State.IsSellingRunes then return false end
+    if not State.RuneEngine or type(State.RuneEngine.BuildSellRuneBasket) ~= "function" or type(State.RuneEngine.SellUnkeptRunes) ~= "function" then
+        return false
+    end
+    local now = os.clock()
+    if not forceSell and now < (RaidEngine.DungeonRuneSellFailUntil or 0) then return false end
+    if not forceSell and (now - (RaidEngine.LastDungeonRuneSellAt or 0)) < 12.0 then return false end
+
+    local _, sellCnt = State.RuneEngine.BuildSellRuneBasket()
+    if (sellCnt or 0) <= 0 then
+        RaidEngine.LastDungeonRuneSellAt = now
+        return false
+    end
+
+    local hasPass = ForgeEngine and type(ForgeEngine.HasSellAnywherePass) == "function" and ForgeEngine.HasSellAnywherePass()
+    local prox = workspace:FindFirstChild("Proximity")
+    local cey = prox and prox:FindFirstChild("Greedy Cey")
+    if not hasPass and not cey then return false end
+
+    RaidEngine.LastDungeonRuneSellAt = now
+    if not hasPass and cey then
+        RaidEngine.DungeonSuppressAttack = true
+        RaidEngine.DungeonStatusText = string.format("Greedy Cey: Selling %d unkept rune(s)...", sellCnt)
+        RaidEngine.StatusText = RaidEngine.DungeonStatusText
+        local ceyPos = cey:IsA("Model") and cey:GetPivot().Position or (cey:IsA("BasePart") and cey.Position or nil)
+        if ceyPos and (State.HRP.Position - ceyPos).Magnitude > 9.0 then
+            for _ = 1, 2 do
+                if not RaidEngine.PassThroughDoorCIfNeeded(ceyPos, true) then break end
+            end
+            local PE = State.PotionEngine
+            local safeCF = (PE and type(PE.GetSafeStandCFrame) == "function") and PE.GetSafeStandCFrame(ceyPos) or nil
+            local destCey = (safeCF and safeCF.Position) or Vector3.new(ceyPos.X - 6.0, State.HRP.Position.Y, ceyPos.Z + 6.0)
+            if (destCey - State.HRP.Position).Magnitude <= 22.0 and math.abs(destCey.Y - State.HRP.Position.Y) <= 8.0 then
+                RaidEngine.WalkOnDungeonFloor(destCey, 2.0, 5.0)
+            else
+                RaidEngine.MoveOnDungeonFloor(destCey, 2.2, ceyPos, true)
+            end
+        end
+    end
+
+    local okCall, _, soldOk = pcall(State.RuneEngine.SellUnkeptRunes, true, false, true)
+    if okCall and soldOk == true then
+        RaidEngine.DungeonRuneSellConsecFails = 0
+        RaidEngine.DungeonRuneSellFailUntil = 0
+        return true
+    end
+    local fails = (RaidEngine.DungeonRuneSellConsecFails or 0) + 1
+    RaidEngine.DungeonRuneSellConsecFails = fails
+    RaidEngine.DungeonRuneSellFailUntil = os.clock() + (fails >= 2 and 60.0 or 25.0)
+    return false
 end
 
 -- Helper: mine matching Eclipse Rock & Moon Stone nodes in workspace.Rocks["Eclipse Temple"] (1 clean pass) before stepping into Goal_Arena
@@ -21000,6 +21775,9 @@ function RaidEngine.MineEclipseTempleRocks()
     end
     if allowSellNow and RaidEngine.TrySellOresAtDungeonCey(false) then
         return true, 0.25
+    end
+    if allowSellNow and Config.AutoSellRunes and RaidEngine.TrySellRunesAtDungeonCey(false) then
+        return true, 0.20
     end
 
     -- 3. Greedy Cey Potion Restock IMMEDIATELY after crossing Door_C (right at the cave entrance, BEFORE moving deeper into rocks!)
@@ -22273,6 +23051,9 @@ function RaidEngine.StepDungeonRun()
                 if Config.DungeonKeepSellEnabled then
                     RaidEngine.TrySellOresAtDungeonCey(false)
                 end
+                if Config.AutoSellRunes then
+                    RaidEngine.TrySellRunesAtDungeonCey(false)
+                end
                 if Config.DungeonAutoBuyPotions then
                     RaidEngine.RestockAtDungeonCeyShop(RaidEngine.NeedsDungeonCeyRestock(false), false)
                 end
@@ -22605,6 +23386,8 @@ task.spawn(function()
                 end
                 if activeArena and not RaidEngine.RecoveringHP then
                     pcall(NavEngine.PreventBossArenaVoidFall)
+                elseif not RaidEngine.RecoveringHP and workspace:FindFirstChild("RaidLevels") ~= nil then
+                    pcall(NavEngine.PreventRaidVoidFall)
                 end
                 local inAbyssRun = RaidEngine.IsInAbyssRun()
                 local liveFloor = inAbyssRun and RaidEngine.GetCurrentAbyssFloor() or (RaidEngine.CurrentFloor or 0)
@@ -22810,6 +23593,9 @@ task.spawn(function()
                             if safeCF and State.HRP then
                                 if not RaidEngine.SkyAnchorCF then
                                     local riseDist = (safeCF.Position - State.HRP.Position).Magnitude
+                                    local startRiseY = State.HRP.Position.Y
+                                    local riseInterrupted = false
+                                    local reachedSafe = (riseDist <= 4.0)
                                     if riseDist > 4.0 then
                                         -- Fly unanchored with live physics velocity so Roblox replicates our new high/far position to the server
                                         State.Humanoid.AutoRotate = true
@@ -22820,7 +23606,6 @@ task.spawn(function()
                                         local riseStart = os.clock()
                                         local curP = State.HRP.Position
                                         local prevRisePos = curP
-                                        local reachedSafe = false
                                         while ScriptRunning and State.HRP and (os.clock() - riseStart) < 4.5 do
                                             local dt = RunService.Heartbeat:Wait()
                                             local stillRegenEnabled = inDungeonRun and (Config.AutoDungeon and Config.DungeonLowHpFallback ~= false) or ((not inDungeonRun) and Config.AutoRaid and Config.RaidLowHpFallback)
@@ -22833,6 +23618,7 @@ task.spawn(function()
                                             local actualP = State.HRP.Position
                                             if (actualP - prevRisePos).Magnitude > 9.0 then
                                                 -- Server rubberband during rise: abort cleanly instead of fighting anti-TP
+                                                riseInterrupted = true
                                                 CombatEngine.RubberbandPauseUntil = os.clock() + 0.65
                                                 break
                                             end
@@ -22867,15 +23653,25 @@ task.spawn(function()
                                     end
                                     if State.HRP then
                                         local remToSafe = (safeCF.Position - State.HRP.Position).Magnitude
-                                        local anchorCF = (remToSafe <= 3.5) and safeCF or (CFrame.new(State.HRP.Position) * safeCF.Rotation)
-                                        if remToSafe <= 14.0 or State.HRP.Position.Y >= (safeCF.Position.Y - 14.0) then
+                                        local safelyElevated = (not riseInterrupted) and (reachedSafe or remToSafe <= 14.0 or State.HRP.Position.Y >= (safeCF.Position.Y - 14.0) or State.HRP.Position.Y >= (startRiseY + 14.0))
+                                        if safelyElevated then
+                                            local anchorCF = (remToSafe <= 3.5) and safeCF or (CFrame.new(State.HRP.Position) * safeCF.Rotation)
                                             RaidEngine.SkyAnchorCF = anchorCF
+                                            State.Humanoid.AutoRotate = false
+                                            State.HRP.CFrame = anchorCF
+                                            State.HRP.Anchored = true
+                                            State.HRP.AssemblyLinearVelocity = Vector3.zero
+                                            State.HRP.AssemblyAngularVelocity = Vector3.zero
+                                        else
+                                            -- Rise was interrupted near ground/mob height: NEVER freeze anchored on the floor with parry/attacks muted!
+                                            if State.HRP.Anchored then State.HRP.Anchored = false end
+                                            if State.Humanoid then State.Humanoid.AutoRotate = true end
+                                            if not Config.Noclip and not NavEngine.IsGliding then pcall(NavEngine.RestoreCharacterPhysics) end
+                                            pcall(NavEngine.SurfaceIfUnderground, 120)
+                                            RaidEngine.SafeRegenCF = nil
+                                            task.wait(0.12)
+                                            continue
                                         end
-                                        State.Humanoid.AutoRotate = false
-                                        State.HRP.CFrame = anchorCF
-                                        State.HRP.Anchored = true
-                                        State.HRP.AssemblyLinearVelocity = Vector3.zero
-                                        State.HRP.AssemblyAngularVelocity = Vector3.zero
                                     end
                                 else
                                     local stillRegenEnabled3 = inDungeonRun and (Config.AutoDungeon and Config.DungeonLowHpFallback ~= false) or ((not inDungeonRun) and Config.AutoRaid and Config.RaidLowHpFallback)
@@ -23095,6 +23891,10 @@ task.spawn(function()
                             loopDelay = 1.5
                         elseif mwPlan.action == "WAIT_LOCAL" then
                             RaidEngine.StatusText = mwPlan.reason or string.format("Waiting for %s...", tostring(effMode))
+                            -- Run Stage 1 Bag Maintenance (Auto-Sell Runes -> Auto-Depot Ores -> Auto-Sell Ores -> Mob Loot) & Stage 2 Potions during boss cooldown waits!
+                            if type(RaidEngine.RunPreRunIslandMaintenance) == "function" then
+                                pcall(RaidEngine.RunPreRunIslandMaintenance, false)
+                            end
                             -- Pre-restock Health & Damage Potions while waiting on boss cooldown (when not yielding to AutoMine)
                             if not (Config.AutoMine and Config.AutoMineYieldToBoss) and State.PotionEngine then
                                 if Config.RaidAutoBuyHealthPots and type(State.PotionEngine.EnsureHealthPotionsStock) == "function" then
@@ -25935,9 +26735,16 @@ function PotionEngine.RiseToSafeAirForDrink()
     local riseSpeed = math.clamp(tonumber(Config.GlideSpeed) or 50, 20, 52)
     local riseStart = os.clock()
     local curP = State.HRP.Position
+    local startRiseY = curP.Y
     local prevPos = curP
+    local riseInterrupted = false
+    local reachedSafe = ((safeCF.Position - curP).Magnitude <= 3.5)
 
     while ScriptRunning and State.HRP and State.Humanoid and State.Humanoid.Health > 0 and State.InAirPotionDrink and (os.clock() - riseStart) < 4.0 do
+        if RaidEngine and RaidEngine.IsEnded then
+            riseInterrupted = true
+            break
+        end
         local dt = RunService.Heartbeat:Wait()
         if not State.HRP or not State.Humanoid or State.Humanoid.Health <= 0 or not State.InAirPotionDrink then break end
         if State.Character then
@@ -25947,6 +26754,7 @@ function PotionEngine.RiseToSafeAirForDrink()
         end
         local actualP = State.HRP.Position
         if (actualP - prevPos).Magnitude > 9.0 then
+            riseInterrupted = true
             break
         end
         curP = actualP
@@ -25956,6 +26764,7 @@ function PotionEngine.RiseToSafeAirForDrink()
             State.HRP.CFrame = safeCF
             State.HRP.AssemblyLinearVelocity = Vector3.zero
             State.HRP.AssemblyAngularVelocity = Vector3.zero
+            reachedSafe = true
             break
         end
         local step = math.min(dMag, riseSpeed * dt, 2.5)
@@ -25968,14 +26777,17 @@ function PotionEngine.RiseToSafeAirForDrink()
 
     if State.HRP and State.Humanoid and State.Humanoid.Health > 0 and State.InAirPotionDrink then
         local rem = (safeCF.Position - State.HRP.Position).Magnitude
-        local anchorCF = (rem <= 3.5) and safeCF or CFrame.new(State.HRP.Position)
-        PotionEngine.DrinkSkyAnchorCF = anchorCF
-        State.HRP.CFrame = anchorCF
-        State.HRP.Anchored = true
-        State.HRP.AssemblyLinearVelocity = Vector3.zero
-        State.HRP.AssemblyAngularVelocity = Vector3.zero
-        State.Humanoid.AutoRotate = false
-        reachedAir = true
+        local safelyElevated = (not riseInterrupted) and (reachedSafe or rem <= 10.0 or State.HRP.Position.Y >= (startRiseY + 14.0))
+        if safelyElevated then
+            local anchorCF = (rem <= 3.5) and safeCF or CFrame.new(State.HRP.Position)
+            PotionEngine.DrinkSkyAnchorCF = anchorCF
+            State.HRP.CFrame = anchorCF
+            State.HRP.Anchored = true
+            State.HRP.AssemblyLinearVelocity = Vector3.zero
+            State.HRP.AssemblyAngularVelocity = Vector3.zero
+            State.Humanoid.AutoRotate = false
+            reachedAir = true
+        end
     end
     end)
     if not okAir then
@@ -26009,8 +26821,16 @@ function PotionEngine.RunAutoUseCycle(forceNow, allowDuringShop, skipRestoreTool
             or (MiningEngine and MiningEngine.DefenseSkyAnchorCF ~= nil)
         local inSafeLobby = RaidEngine and type(RaidEngine.IsInAbyssLobby) == "function" and RaidEngine.IsInAbyssLobby()
         local inDungeon = RaidEngine and type(RaidEngine.IsInDungeonRun) == "function" and RaidEngine.IsInDungeonRun()
-        if not allowDuringShop and not State.IsBuyingPotions and not alreadyInSky and not inSafeLobby and not inDungeon then
+        local raidEndedNow = RaidEngine and RaidEngine.IsEnded == true
+        local nearCount = (State.HRP and CombatEngine and type(CombatEngine.GetNearbyMobs) == "function")
+            and select(1, CombatEngine.GetNearbyMobs(State.HRP.Position, 38.0)) or 0
+        if raidEndedNow then return end
+        if not allowDuringShop and not State.IsBuyingPotions and not alreadyInSky and not inSafeLobby and not inDungeon and nearCount > 0 then
             liftedIntoAir = PotionEngine.RiseToSafeAirForDrink()
+            if not liftedIntoAir then
+                -- Rise aborted (e.g. wave teleport / rubberband) with hostile mobs nearby: abort drinking so combat/parry resumes immediately!
+                return
+            end
         end
 
         local hpPct = (State.Humanoid.Health / math.max(1, State.Humanoid.MaxHealth)) * 100
@@ -26227,8 +27047,14 @@ function PotionEngine.RunCombatDamageUseCycle(allowDuringShop, skipRestoreTool)
         local alreadyInSky = (RaidEngine and RaidEngine.SkyAnchorCF ~= nil)
             or (MiningEngine and MiningEngine.DefenseSkyAnchorCF ~= nil)
         local inSafeLobby = RaidEngine and type(RaidEngine.IsInAbyssLobby) == "function" and RaidEngine.IsInAbyssLobby()
-        if not allowDuringShop and not State.IsBuyingPotions and not alreadyInSky and not inSafeLobby then
+        if RaidEngine and RaidEngine.IsEnded == true then return end
+        local nearCount = (State.HRP and CombatEngine and type(CombatEngine.GetNearbyMobs) == "function")
+            and select(1, CombatEngine.GetNearbyMobs(State.HRP.Position, 38.0)) or 0
+        if not allowDuringShop and not State.IsBuyingPotions and not alreadyInSky and not inSafeLobby and nearCount > 0 then
             liftedIntoAir = PotionEngine.RiseToSafeAirForDrink()
+            if not liftedIntoAir then
+                return
+            end
         end
 
         local bestId = PotionEngine.GetBestOwnedDamagePotionId()
@@ -26302,8 +27128,14 @@ function PotionEngine.RunCombatHealthUseCycle()
         local alreadyInSky = (RaidEngine and RaidEngine.SkyAnchorCF ~= nil)
             or (MiningEngine and MiningEngine.DefenseSkyAnchorCF ~= nil)
         local inSafeLobby = RaidEngine and type(RaidEngine.IsInAbyssLobby) == "function" and RaidEngine.IsInAbyssLobby()
-        if not alreadyInSky and not inSafeLobby then
+        if RaidEngine and RaidEngine.IsEnded == true then return end
+        local nearCount = (State.HRP and CombatEngine and type(CombatEngine.GetNearbyMobs) == "function")
+            and select(1, CombatEngine.GetNearbyMobs(State.HRP.Position, 38.0)) or 0
+        if not alreadyInSky and not inSafeLobby and nearCount > 0 then
             liftedIntoAir = PotionEngine.RiseToSafeAirForDrink()
+            if not liftedIntoAir then
+                return
+            end
         end
         if PotionEngine.UsePotion(readyId, true, true) then
             usedCount = 1
@@ -28126,6 +28958,7 @@ function RuneEngine.BuildRuneSellCatalog()
     end
     local catalogCount = #RuneEngine.RuneSellTypes
     RuneEngine.RunesModuleLoaded = (catalogCount >= 30)
+    RuneEngine.LastCatalogBuildAt = os.clock()
 
     ResolvePlayerData()
     local misc = State.PlayerData and State.PlayerData.Data and State.PlayerData.Data.Inventory and State.PlayerData.Data.Inventory.Misc
@@ -28136,7 +28969,12 @@ function RuneEngine.BuildRuneSellCatalog()
                 local isRune = (itemTypes[entry.Id] and itemTypes[entry.Id][1] == "Rune")
                     or (okR and Runes and Runes.Runes and Runes.Runes[entry.Id] ~= nil)
                 if isRune and not RuneEngine.IdToDisplayName[entry.Id] then
-                    registerRuneDef(tostring(entry.Id), nil)
+                    local fbDisp = RuneEngine.FallbackIdToDisplayName and RuneEngine.FallbackIdToDisplayName[entry.Id]
+                    if fbDisp then
+                        registerRuneDef(tostring(entry.Id), { Name = fbDisp })
+                    elseif RuneEngine.RunesModuleLoaded then
+                        registerRuneDef(tostring(entry.Id), nil)
+                    end
                 end
             end
         end
@@ -28596,11 +29434,11 @@ end
 -- Fail-safe invariant: if a rune's display name hasn't resolved from Shared.Data.Runes yet, NEVER false-sell it!
 function RuneEngine.ShouldKeepRune(entry)
     if type(entry) ~= "table" or not entry.Id then return true end
-    local dispName = RuneEngine.IdToDisplayName[entry.Id]
-        or (RuneEngine.FallbackIdToDisplayName and RuneEngine.FallbackIdToDisplayName[entry.Id])
-        or nil
+    local mapped = RuneEngine.IdToDisplayName[entry.Id]
+    local fbDisp = RuneEngine.FallbackIdToDisplayName and RuneEngine.FallbackIdToDisplayName[entry.Id] or nil
+    local dispName = (mapped and mapped ~= entry.Id and mapped) or fbDisp or mapped or nil
     if not dispName or (dispName == entry.Id and not RuneEngine.RunesModuleLoaded) then
-        -- Unresolved / still-streaming rune ID: fail safe and KEEP so saved display-name Keep Lists & Trait Rules can never miss!
+        -- Unresolved / still-streaming unknown rune ID: fail safe and KEEP so saved display-name Keep Lists & Trait Rules can never miss!
         return true
     end
     local inKeepList = RuneEngine.IsRuneKept(entry.Id, entry.GUID)
@@ -28733,7 +29571,8 @@ function RuneEngine.ComputeRuneQuality(entry, modeOverride)
 end
 
 function RuneEngine.BuildSellRuneBasket()
-    if #RuneEngine.RuneSellTypes == 0 or next(RuneEngine.IdToDisplayName) == nil then
+    if #RuneEngine.RuneSellTypes == 0 or next(RuneEngine.IdToDisplayName) == nil
+        or (not RuneEngine.RunesModuleLoaded and (os.clock() - (RuneEngine.LastCatalogBuildAt or 0)) >= 2.0) then
         pcall(RuneEngine.BuildRuneSellCatalog)
     end
     ResolvePlayerData()
@@ -28818,19 +29657,35 @@ function RuneEngine.SellUnkeptRunes(fromMobChain, isManual, allowPreRun)
     end
 
     local hasPass = ForgeEngine.HasSellAnywherePass()
+    local prox = workspace:FindFirstChild("Proximity")
+    local hasCey = (prox and prox:FindFirstChild("Greedy Cey") ~= nil)
+    local inDungeon = RaidEngine and type(RaidEngine.IsInDungeonRun) == "function" and RaidEngine.IsInDungeonRun()
+    local inDungeonCeyZone = inDungeon
+        and (tonumber(workspace:GetAttribute("DungeonStep")) == 9)
+        and hasCey
     if not fromMobChain then
-        local hardBlocked = (ForgeEngine.IsBlockedFromNpcTravel and ForgeEngine.IsBlockedFromNpcTravel())
-            or (TeleportEngine and type(TeleportEngine.IsWaypointWarpInFlight) == "function" and TeleportEngine.IsWaypointWarpInFlight())
-        local softRaidBusy = (not isManual) and (not allowPreRun) and (not hasPass) and RaidEngine and type(RaidEngine.IsBusyForShop) == "function" and RaidEngine.IsBusyForShop()
+        -- When Sell Anywhere pass is owned, selling is instant & in-place (zero NPC travel!), so it works INSIDE Dungeons too!
+        -- Without Sell Anywhere, inside Dungeons it is allowed in Step 9 (Pre-Boss Cave) once Greedy Cey is loaded.
+        local inActiveCombatZone = (not inDungeon) and (State.IsInRaid or (RaidEngine and (
+            (type(RaidEngine.IsInActiveRun) == "function" and RaidEngine.IsInActiveRun())
+            or (type(RaidEngine.IsInAbyssLobby) == "function" and RaidEngine.IsInAbyssLobby())
+            or (type(RaidEngine.GetActiveBossArena) == "function" and RaidEngine.GetActiveBossArena() ~= nil)
+        )))
+        local blockedInDungeon = inDungeon and (not hasPass) and (not inDungeonCeyZone)
+        local hardBlocked = inActiveCombatZone
+            or blockedInDungeon
+            or ((not hasPass) and (not inDungeonCeyZone) and (
+                (ForgeEngine.IsBlockedFromNpcTravel and ForgeEngine.IsBlockedFromNpcTravel())
+                or (TeleportEngine and type(TeleportEngine.IsWaypointWarpInFlight) == "function" and TeleportEngine.IsWaypointWarpInFlight())
+            ))
+        local softRaidBusy = (not isManual) and (not allowPreRun) and (not hasPass) and (not inDungeonCeyZone) and RaidEngine and type(RaidEngine.IsBusyForShop) == "function" and RaidEngine.IsBusyForShop()
         if hardBlocked or softRaidBusy then
             if isManual then
-                Notify("Auto Sell Runes", "Wait until you are out of an active Raid / Boss Arena or Waypoint warp.", 3.0)
+                Notify("Auto Sell Runes", inDungeon and "Reach Step 9 (Greedy Cey) or use Sell Anywhere pass to sell runes inside Dungeons." or "Wait until you are out of an active Raid / Boss Arena or Waypoint warp.", 3.0)
             end
             return 0, false
         end
     end
-    local prox = workspace:FindFirstChild("Proximity")
-    local hasCey = (prox and prox:FindFirstChild("Greedy Cey") ~= nil)
     if not hasPass and not hasCey then
         RuneEngine.UpdateSellStatusLabel()
         return 0, false
@@ -28887,14 +29742,16 @@ task.spawn(function()
             end
 
             local hasSellPass = ForgeEngine and type(ForgeEngine.HasSellAnywherePass) == "function" and ForgeEngine.HasSellAnywherePass()
-            local inRaidOrLobby = State.IsInRaid or (RaidEngine and (
-                (type(RaidEngine.IsInActiveRun) == "function" and RaidEngine.IsInActiveRun())
-                or (type(RaidEngine.IsInAbyssLobby) == "function" and RaidEngine.IsInAbyssLobby())
-                or (type(RaidEngine.IsInDungeonRun) == "function" and RaidEngine.IsInDungeonRun())
-                or (type(RaidEngine.GetActiveBossArena) == "function" and RaidEngine.GetActiveBossArena() ~= nil)
-                or (type(RaidEngine.IsLaunchingOrFightingBoss) == "function" and RaidEngine.IsLaunchingOrFightingBoss(true))
-                or ((not hasSellPass) and type(RaidEngine.IsBusyForShop) == "function" and RaidEngine.IsBusyForShop())
-            )) or (TeleportEngine and type(TeleportEngine.IsWaypointWarpInFlight) == "function" and TeleportEngine.IsWaypointWarpInFlight())
+            local inDungeonNow = RaidEngine and type(RaidEngine.IsInDungeonRun) == "function" and RaidEngine.IsInDungeonRun()
+            -- Inside Dungeons: allow instant in-place Sell Anywhere at any step (no movement!), while non-pass Step 9 selling is coordinated cleanly by TrySellRunesAtDungeonCey
+            local inRaidOrLobby = (inDungeonNow and (not hasSellPass))
+                or ((not inDungeonNow) and (State.IsInRaid or (RaidEngine and (
+                    (type(RaidEngine.IsInActiveRun) == "function" and RaidEngine.IsInActiveRun())
+                    or (type(RaidEngine.IsInAbyssLobby) == "function" and RaidEngine.IsInAbyssLobby())
+                    or (type(RaidEngine.GetActiveBossArena) == "function" and RaidEngine.GetActiveBossArena() ~= nil)
+                    or (type(RaidEngine.IsLaunchingOrFightingBoss) == "function" and RaidEngine.IsLaunchingOrFightingBoss(true))
+                    or ((not hasSellPass) and type(RaidEngine.IsBusyForShop) == "function" and RaidEngine.IsBusyForShop())
+                )) or (TeleportEngine and type(TeleportEngine.IsWaypointWarpInFlight) == "function" and TeleportEngine.IsWaypointWarpInFlight())))
 
             if Config.AutoSellRunes
                 and not inRaidOrLobby
@@ -29675,6 +30532,7 @@ local AutoSellEngine = {
     LastSellAt = 0,
     TotalOresSold = 0,
 }
+State.AutoSellEngine = AutoSellEngine
 
 function AutoSellEngine.SaveConfig()
     if Config.AutoSaveConfig ~= false and ConfigManager and type(ConfigManager.ScheduleSave) == "function" then
@@ -29929,13 +30787,14 @@ function AutoSellEngine.RunSellCycle(isManual, allowPreRun)
     local inDungeonCeyZone = inDungeon
         and (tonumber(workspace:GetAttribute("DungeonStep")) == 9)
         and (proxCheck and proxCheck:FindFirstChild("Greedy Cey") ~= nil)
-    local inRestrictedZone = (not inDungeonCeyZone) and (State.IsInRaid
+    local inActiveCombatZone = (not inDungeonCeyZone) and (State.IsInRaid
         or (RaidEngine and (
             RaidEngine.IsInActiveRun()
             or RaidEngine.IsInAbyssLobby()
             or RaidEngine.GetActiveBossArena() ~= nil
-            or (type(RaidEngine.IsLaunchingOrFightingBoss) == "function" and RaidEngine.IsLaunchingOrFightingBoss(true))
         )))
+    local inRestrictedZone = inActiveCombatZone
+        or ((not inDungeonCeyZone) and (not hasPass) and RaidEngine and type(RaidEngine.IsLaunchingOrFightingBoss) == "function" and RaidEngine.IsLaunchingOrFightingBoss(true))
     if inRestrictedZone and not hasPass then
         if isManual and inDungeon then
             AutoSellEngine.NotifyDungeonRedirect(true)
@@ -29951,10 +30810,13 @@ function AutoSellEngine.RunSellCycle(isManual, allowPreRun)
             end
             return 0, false
         end
-        -- Never hijack the player away from an active/imminent Boss/Raid launch or an in-flight Waypoint warp!
-        if inRestrictedZone
-            or ((not allowPreRun) and (not hasPass) and RaidEngine and type(RaidEngine.IsBusyForShop) == "function" and RaidEngine.IsBusyForShop())
-            or (TeleportEngine and type(TeleportEngine.IsWaypointWarpInFlight) == "function" and TeleportEngine.IsWaypointWarpInFlight()) then
+        -- Never hijack the player away from an active/imminent Boss/Raid launch or an in-flight Waypoint warp (matches RuneEngine Sell Anywhere parity!)
+        if inActiveCombatZone
+            or ((not hasPass) and (
+                inRestrictedZone
+                or ((not allowPreRun) and RaidEngine and type(RaidEngine.IsBusyForShop) == "function" and RaidEngine.IsBusyForShop())
+                or (TeleportEngine and type(TeleportEngine.IsWaypointWarpInFlight) == "function" and TeleportEngine.IsWaypointWarpInFlight())
+            )) then
             return 0, false
         end
         if State.IsAutoForging or State.DrainingFullBag or State.IsCrafting or State.IsBuyingPotions or State.IsBuyingHealthPotions or State.IsMovingToRaidPad or State.IsEnhancing or State.IsMiningComet or State.SellingMobLoot or State.IsSellingRunes or State.IsDepositingVault then
@@ -30003,6 +30865,10 @@ function AutoSellEngine.RunSellCycle(isManual, allowPreRun)
     if soldOk then
         AutoSellEngine.TotalOresSold = AutoSellEngine.TotalOresSold + plan.oreUnits
         Notify("Ore Auto-Sell", string.format("Sold %d ore(s) (%d types)!", plan.oreUnits, plan.oreTypes), 3.0)
+        -- Keep Auto-Sell Runes in lockstep with Auto-Sell Ores: since we are already at Greedy Cey (or have Sell Anywhere), sell any matching unkept runes right away!
+        if (not allowPreRun) and Config.AutoSellRunes and State.RuneEngine and type(State.RuneEngine.SellUnkeptRunes) == "function" then
+            pcall(State.RuneEngine.SellUnkeptRunes, true, false, true)
+        end
     elseif isManual then
         Notify("Ore Auto-Sell", "Sell attempt failed (check Greedy Cey / Sell Anywhere).", 3.0)
     end
@@ -30024,7 +30890,7 @@ task.spawn(function()
             local inDungeon = RaidEngine and type(RaidEngine.IsInDungeonRun) == "function" and RaidEngine.IsInDungeonRun()
             if not inDungeon then
                 AutoSellEngine._NotifiedDungeonThisRun = false
-            elseif (Config.AutoSellMenuEnabled or Config.AutoSellRunes or Config.AutoSellMobLootWhenFull)
+            elseif (Config.AutoSellMenuEnabled or Config.AutoSellMobLootWhenFull)
                 and Config.DungeonKeepSellEnabled ~= true then
                 AutoSellEngine.NotifyDungeonRedirect(false)
             end
@@ -30419,19 +31285,23 @@ do
 end
 
 -- ===================================================================
--- 12D-2. AUTO RECYCLE ACCESSORIES ENGINE (AccessoryService.RF.Recycle)
+-- 12D-2. AUTO RECYCLE / SELL ACCESSORIES ENGINE (AccessoryService.RF.Recycle & RF.Sell)
 -- ===================================================================
 local AccessoryEngine = {
     IsRunning = false,
     LastSweepAt = 0,
     TotalRecycled = 0,
     TotalStonesEarned = 0,
+    TotalSold = 0,
+    TotalGoldEarned = 0,
     StatusLabel = nil,
     SetOrder = { "Iron", "Silver", "Sapphire", "Dawn", "Dusk", "Eclipse" },
     SlotOrder = { "Necklace", "Earring", "Ring", "Belt" },
     FallbackStones = { Iron = 1, Silver = 2, Sapphire = 3, Dawn = 5, Dusk = 10, Eclipse = 20 },
+    FallbackSellPrice = { Iron = 1000, Silver = 2500, Sapphire = 5000, Dawn = 12000, Dusk = 25000, Eclipse = 50000 },
     FallbackRarity = { Iron = "Common", Silver = "Uncommon", Sapphire = "Rare", Dawn = "Epic", Dusk = "Legendary", Eclipse = "Mythic" },
 }
+State.AccessoryEngine = AccessoryEngine
 
 function AccessoryEngine.GetModuleData()
     local ok, mod = pcall(function()
@@ -30478,6 +31348,35 @@ function AccessoryEngine.GetStoneYield(setName, accData)
         if v and v > 0 then return v end
     end
     return AccessoryEngine.FallbackStones[setName] or 1
+end
+
+function AccessoryEngine.GetSellValue(item, accData)
+    accData = accData or AccessoryEngine.GetModuleData()
+    if accData and type(accData.SellValue) == "function" and type(item) == "table" then
+        local okV, val = pcall(accData.SellValue, item)
+        if okV and type(val) == "number" and val > 0 then
+            return math.floor(val)
+        end
+    end
+    local setName = type(item) == "table" and tostring(item.Set or "") or tostring(item or "")
+    local upg = (type(item) == "table" and tonumber(item.Upgrade)) or 0
+    local base = (accData and type(accData.Sell) == "table" and type(accData.Sell.Price) == "table" and tonumber(accData.Sell.Price[setName]))
+        or AccessoryEngine.FallbackSellPrice[setName]
+        or 1000
+    local perLvl = (accData and type(accData.Sell) == "table" and tonumber(accData.Sell.PerLevel)) or 0.1
+    return math.floor(base * (1 + perLvl * math.max(0, upg)))
+end
+
+function AccessoryEngine.IsSellMode(modeOverride)
+    local m = tostring(modeOverride or Config.AccessoryActionMode or "Recycle (Eclipse Stones)"):lower()
+    return m:find("sell", 1, true) ~= nil
+end
+
+function AccessoryEngine.CanSellAccessories(accData)
+    accData = accData or AccessoryEngine.GetModuleData()
+    local needsPass = (accData and type(accData.Sell) == "table" and accData.Sell.NeedsPass == true)
+    if not needsPass then return true end
+    return ForgeEngine and type(ForgeEngine.HasSellAnywherePass) == "function" and ForgeEngine.HasSellAnywherePass()
 end
 
 function AccessoryEngine.GetEquippedGuidMap(data, accData)
@@ -30554,6 +31453,7 @@ function AccessoryEngine.BuildRecyclePlan()
         protectedCount = 0,
         matchedGuids = {},
         estimatedStones = 0,
+        estimatedGold = 0,
         bySet = {},
     }
 
@@ -30578,6 +31478,7 @@ function AccessoryEngine.BuildRecyclePlan()
                     table.insert(plan.matchedGuids, guid)
                     local stones = AccessoryEngine.GetStoneYield(setName, accData)
                     plan.estimatedStones = plan.estimatedStones + stones
+                    plan.estimatedGold = plan.estimatedGold + AccessoryEngine.GetSellValue(item, accData)
                     plan.bySet[setName] = (plan.bySet[setName] or 0) + 1
                 end
             end
@@ -30598,13 +31499,29 @@ function AccessoryEngine.UpdateStatusUI(plan)
         end
     end
     local breakdown = (#parts > 0) and table.concat(parts, ", ") or "None matching current filter"
-    local title = string.format(
-        "Bag: %d / %d  |  Ready: %d (~%d Eclipse Stones)",
-        plan.totalOwned, plan.bagLimit, #plan.matchedGuids, plan.estimatedStones
-    )
+    local sellMode = AccessoryEngine.IsSellMode()
+    local title
+    if sellMode then
+        title = string.format(
+            "Bag: %d / %d  |  Ready: %d (~$%d Gold)",
+            plan.totalOwned, plan.bagLimit, #plan.matchedGuids, plan.estimatedGold
+        )
+    else
+        title = string.format(
+            "Bag: %d / %d  |  Ready: %d (~%d Eclipse Stones)",
+            plan.totalOwned, plan.bagLimit, #plan.matchedGuids, plan.estimatedStones
+        )
+    end
+    local sessionParts = {}
+    if AccessoryEngine.TotalRecycled > 0 or not sellMode then
+        table.insert(sessionParts, string.format("%d recycled (+%d Stones)", AccessoryEngine.TotalRecycled, AccessoryEngine.TotalStonesEarned))
+    end
+    if AccessoryEngine.TotalSold > 0 or sellMode then
+        table.insert(sessionParts, string.format("%d sold (+$%d)", AccessoryEngine.TotalSold, AccessoryEngine.TotalGoldEarned))
+    end
     local desc = string.format(
-        "%s  |  Protected: %d  |  Session: %d recycled (+%d Stones)",
-        breakdown, plan.protectedCount, AccessoryEngine.TotalRecycled, AccessoryEngine.TotalStonesEarned
+        "%s  |  Protected: %d  |  Session: %s",
+        breakdown, plan.protectedCount, table.concat(sessionParts, " / ")
     )
     pcall(function()
         if AccessoryEngine.StatusLabel.SetTitle then AccessoryEngine.StatusLabel:SetTitle(title) end
@@ -30612,12 +31529,20 @@ function AccessoryEngine.UpdateStatusUI(plan)
     end)
 end
 
-function AccessoryEngine.RecycleMatched(isManual)
+function AccessoryEngine.ProcessMatched(modeOverride, isManual)
+    local isSell = AccessoryEngine.IsSellMode(modeOverride)
+    local titleTag = isSell and "Auto Sell Accessories" or "Auto Recycle Accessories"
+    local verbLower = isSell and "sell" or "recycle"
+
     if AccessoryEngine.IsRunning then
-        if isManual then Notify("Auto Recycle Accessories", "A recycle sweep is already in progress.", 2.5) end
+        if isManual then Notify(titleTag, "An accessory " .. verbLower .. " sweep is already in progress.", 2.5) end
         return 0, false
     end
-    if not Remotes.AccessoryRecycle then
+    if isSell and not AccessoryEngine.CanSellAccessories() then
+        if isManual then Notify(titleTag, "Selling accessories currently requires the Sell Anywhere gamepass.", 3.0) end
+        return 0, false
+    end
+    if (isSell and not Remotes.AccessorySell) or ((not isSell) and not Remotes.AccessoryRecycle) then
         pcall(ResolveRemotes)
     end
 
@@ -30627,7 +31552,7 @@ function AccessoryEngine.RecycleMatched(isManual)
         if not isManual then
             AccessoryEngine.LastSweepAt = os.clock()
         else
-            Notify("Auto Recycle Accessories", "No unequipped/unprotected accessories match your filters.", 3.0)
+            Notify(titleTag, "No unequipped/unprotected accessories match your filters.", 3.0)
         end
         return 0, false
     end
@@ -30635,24 +31560,27 @@ function AccessoryEngine.RecycleMatched(isManual)
     AccessoryEngine.IsRunning = true
     AccessoryEngine.LastSweepAt = os.clock()
 
-    local recycledCount = 0
+    local processedCount = 0
     local earnedStones = 0
+    local earnedGold = 0
     local runOk, runErr = pcall(function()
-        local function snapshotGuids()
+        local function snapshotItems()
             ResolvePlayerData()
-            local set = {}
+            local map = {}
             local data = State.PlayerData and State.PlayerData.Data
             local items = data and type(data.Accessories) == "table" and type(data.Accessories.Items) == "table" and data.Accessories.Items or {}
-            for _, it in ipairs(items) do
+            for _, it in pairs(items) do
                 if type(it) == "table" and type(it.GUID) == "string" then
-                    set[it.GUID] = it.Set or ""
+                    map[it.GUID] = it
                 end
             end
-            return set
+            return map
         end
 
         local accData = AccessoryEngine.GetModuleData()
-        local preMap = snapshotGuids()
+        local preMap = snapshotItems()
+        local targetRemote = isSell and Remotes.AccessorySell or Remotes.AccessoryRecycle
+        local svcMethod = isSell and "Sell" or "Recycle"
 
         -- Send in chunks of up to 25 GUIDs per invoke
         local chunkSize = 25
@@ -30663,18 +31591,18 @@ function AccessoryEngine.RecycleMatched(isManual)
             end
 
             local invoked = false
-            if Remotes.AccessoryRecycle then
+            if targetRemote then
                 local okInv = pcall(function()
-                    Remotes.AccessoryRecycle:InvokeServer(chunk)
+                    targetRemote:InvokeServer(chunk)
                 end)
                 invoked = okInv
             end
 
-            -- Wait briefly for Replica replication; fallback to identity-2 Knit AccessoryService:Recycle if untouched
+            -- Wait briefly for Replica replication; fallback to identity-2 Knit AccessoryService:Sell / :Recycle if untouched
             local removedAny = false
             local deadline = os.clock() + 1.0
             while os.clock() < deadline do
-                local curMap = snapshotGuids()
+                local curMap = snapshotItems()
                 for _, g in ipairs(chunk) do
                     if preMap[g] and not curMap[g] then
                         removedAny = true
@@ -30689,38 +31617,53 @@ function AccessoryEngine.RecycleMatched(isManual)
                 runAsGameThread(function()
                     local KnitPkg = safeRequire(ReplicatedStorage.Shared.Packages.Knit)
                     local accSvc = KnitPkg and KnitPkg.GetService("AccessoryService")
-                    if accSvc and type(accSvc.Recycle) == "function" then
-                        pcall(function() accSvc:Recycle(chunk):await() end)
+                    if accSvc and type(accSvc[svcMethod]) == "function" then
+                        pcall(function() accSvc[svcMethod](accSvc, chunk):await() end)
                     end
                 end, 3.0)
                 task.wait(0.35)
             end
         end
 
-        local postMap = snapshotGuids()
+        local postMap = snapshotItems()
         for _, g in ipairs(plan.matchedGuids) do
-            if preMap[g] and not postMap[g] then
-                recycledCount = recycledCount + 1
-                earnedStones = earnedStones + AccessoryEngine.GetStoneYield(preMap[g], accData)
+            local prevItem = preMap[g]
+            if prevItem and not postMap[g] then
+                processedCount = processedCount + 1
+                if isSell then
+                    earnedGold = earnedGold + AccessoryEngine.GetSellValue(prevItem, accData)
+                else
+                    earnedStones = earnedStones + AccessoryEngine.GetStoneYield(prevItem.Set or "", accData)
+                end
             end
         end
     end)
 
     AccessoryEngine.IsRunning = false
     if not runOk then
-        warn("[The Forge Auto Recycle Accessories]:", runErr)
+        warn("[The Forge " .. titleTag .. "]:", runErr)
     end
 
-    if recycledCount > 0 then
-        AccessoryEngine.TotalRecycled = AccessoryEngine.TotalRecycled + recycledCount
-        AccessoryEngine.TotalStonesEarned = AccessoryEngine.TotalStonesEarned + earnedStones
-        Notify(
-            "Auto Recycle Accessories",
-            string.format("Recycled %d accessory(s) for ~%d Eclipse Stone(s)!", recycledCount, earnedStones),
-            3.0
-        )
+    if processedCount > 0 then
+        if isSell then
+            AccessoryEngine.TotalSold = AccessoryEngine.TotalSold + processedCount
+            AccessoryEngine.TotalGoldEarned = AccessoryEngine.TotalGoldEarned + earnedGold
+            Notify(
+                titleTag,
+                string.format("Sold %d accessory(s) for ~$%d Gold!", processedCount, earnedGold),
+                3.0
+            )
+        else
+            AccessoryEngine.TotalRecycled = AccessoryEngine.TotalRecycled + processedCount
+            AccessoryEngine.TotalStonesEarned = AccessoryEngine.TotalStonesEarned + earnedStones
+            Notify(
+                titleTag,
+                string.format("Recycled %d accessory(s) for ~%d Eclipse Stone(s)!", processedCount, earnedStones),
+                3.0
+            )
+        end
     elseif isManual then
-        Notify("Auto Recycle Accessories", "Recycle request did not remove any accessories (check equipped/favorited state).", 3.0)
+        Notify(titleTag, string.format("%s request did not remove any accessories (check equipped/favorited state).", isSell and "Sell" or "Recycle"), 3.0)
     end
 
     task.delay(0.25, function()
@@ -30728,10 +31671,18 @@ function AccessoryEngine.RecycleMatched(isManual)
             pcall(AccessoryEngine.UpdateStatusUI)
         end
     end)
-    return recycledCount, recycledCount > 0
+    return processedCount, processedCount > 0
 end
 
--- Background Auto Recycle Accessories Loop (self-recovering outer pcall supervisor)
+function AccessoryEngine.RecycleMatched(isManual)
+    return AccessoryEngine.ProcessMatched("Recycle (Eclipse Stones)", isManual)
+end
+
+function AccessoryEngine.SellMatched(isManual)
+    return AccessoryEngine.ProcessMatched("Sell (Gold)", isManual)
+end
+
+-- Background Auto Recycle / Sell Accessories Loop (self-recovering outer pcall supervisor)
 task.spawn(function()
     local tickCount = 0
     while ScriptRunning and _G.__TheForge_RunEpoch == MY_RUN_EPOCH do
@@ -30746,12 +31697,12 @@ task.spawn(function()
                 and not State.IsAutoForging
                 and (os.clock() - (AccessoryEngine.LastSweepAt or 0)) >= interval
             then
-                pcall(AccessoryEngine.RecycleMatched, false)
+                pcall(AccessoryEngine.ProcessMatched, nil, false)
             end
         end)
         if not okAccLoop then
             AccessoryEngine.IsRunning = false
-            warn("[The Forge Auto Recycle Accessories Loop]:", errAccLoop)
+            warn("[The Forge Auto Accessories Loop]:", errAccLoop)
             task.wait(2.0)
         else
             task.wait(1.0)
@@ -30811,6 +31762,7 @@ local QuestEngine = {
         },
     },
 }
+State.QuestEngine = QuestEngine
 
 function QuestEngine.FindNpcInstance(npcName)
     local prox = workspace:FindFirstChild("Proximity")
@@ -33745,7 +34697,7 @@ do
     -- SUB-TAB 5: ACCESSORIES (AUTO RECYCLE ACCESSORIES -> ECLIPSE STONES)
     -- ===================================================================
     do
-        local AccRecycleSec = SubAccessories:Section({ Title = "Auto Recycle Accessories", Side = "Left" })
+        local AccRecycleSec = SubAccessories:Section({ Title = "Auto Recycle / Sell Accessories", Side = "Left" })
         local AccProtectSec = SubAccessories:Section({ Title = "Protection & Actions", Side = "Right" })
 
         AccessoryEngine.StatusLabel = AccRecycleSec:Label({
@@ -33754,23 +34706,37 @@ do
         })
 
         State.RegisterAutomationToggle("AutoRecycleAccessories", AccRecycleSec:Toggle({
-            Title = "Enable Auto Recycle Accessories",
-            Desc = "Automatically recycles matching unequipped, non-favorited accessories into Eclipse Stones",
+            Title = "Enable Auto Recycle / Sell Accessories",
+            Desc = "Automatically recycles (Eclipse Stones) or sells (Gold) matching unequipped, non-favorited accessories",
             Value = Config.AutoRecycleAccessories,
             Callback = function(val)
                 Config.AutoRecycleAccessories = val
                 if val then
                     task.spawn(function()
                         pcall(AccessoryEngine.UpdateStatusUI)
-                        pcall(AccessoryEngine.RecycleMatched, false)
+                        pcall(AccessoryEngine.ProcessMatched, nil, false)
                     end)
                 end
             end
         }))
 
         AccRecycleSec:Dropdown({
-            Title = "Recycle Accessory Sets",
-            Desc = "Iron (Common, 1) | Silver (Uncommon, 2) | Sapphire (Rare, 3) | Dawn (Epic, 5) | Dusk (Legendary, 10) | Eclipse (Mythic, 20)",
+            Title = "Accessory Action Mode",
+            Desc = "Choose whether auto-sweep Recycles for Eclipse Stones or Sells for Gold (works anywhere, no Sell Anywhere pass needed)",
+            List = { "Recycle (Eclipse Stones)", "Sell (Gold)" },
+            Value = Config.AccessoryActionMode or "Recycle (Eclipse Stones)",
+            Multi = false,
+            Callback = function(val)
+                if type(val) == "string" and val ~= "" then
+                    Config.AccessoryActionMode = val
+                    task.spawn(function() pcall(AccessoryEngine.UpdateStatusUI) end)
+                end
+            end
+        })
+
+        AccRecycleSec:Dropdown({
+            Title = "Target Accessory Sets",
+            Desc = "Iron (1 Stone / $1k) | Silver (2 / $2.5k) | Sapphire (3 / $5k) | Dawn (5 / $12k) | Dusk (10 / $25k) | Eclipse (20 / $50k)",
             List = AccessoryEngine.GetSetOptions(),
             Value = Config.AccessoryRecycleSets,
             Multi = true,
@@ -33787,8 +34753,8 @@ do
         })
 
         AccRecycleSec:Dropdown({
-            Title = "Recycle Accessory Slots",
-            Desc = "Only accessories in the selected slots will be recycled",
+            Title = "Target Accessory Slots",
+            Desc = "Only accessories in the selected slots will be recycled or sold",
             List = AccessoryEngine.GetSlotOptions(),
             Value = Config.AccessoryRecycleSlots,
             Multi = true,
@@ -33805,8 +34771,8 @@ do
         })
 
         AccRecycleSec:Slider({
-            Title = "Auto Recycle Interval (sec)",
-            Desc = "How often to check & recycle matching accessories",
+            Title = "Auto Sweep Interval (sec)",
+            Desc = "How often to check & recycle/sell matching accessories",
             Min = 2,
             Max = 60,
             Value = Config.AccessoryRecycleInterval or 5.0,
@@ -33818,7 +34784,7 @@ do
 
         AccProtectSec:Label({
             Title = "Equipped & Favorited Always Protected",
-            Desc = "Equipped accessories and favorited/locked accessories are NEVER recycled under any setting"
+            Desc = "Equipped accessories, loadout accessories, and favorited/locked accessories are NEVER recycled or sold"
         })
 
         AccProtectSec:Toggle({
@@ -33842,7 +34808,7 @@ do
         })
 
         AccProtectSec:Button({
-            Title = "Recycle Matching Accessories Now",
+            Title = "Recycle Matching Now (Eclipse Stones)",
             Desc = "Immediately recycles all matching unprotected accessories into Eclipse Stones",
             Callback = function()
                 task.spawn(function()
@@ -33852,8 +34818,18 @@ do
         })
 
         AccProtectSec:Button({
+            Title = "Sell Matching Now (Gold)",
+            Desc = "Immediately sells all matching unprotected accessories for Gold via AccessoryService",
+            Callback = function()
+                task.spawn(function()
+                    pcall(AccessoryEngine.SellMatched, true)
+                end)
+            end
+        })
+
+        AccProtectSec:Button({
             Title = "Refresh Accessory Preview",
-            Desc = "Re-scans your Accessory bag and updates the live match & Eclipse Stone estimate",
+            Desc = "Re-scans your Accessory bag and updates the live match & Stone/Gold estimate",
             Callback = function()
                 task.spawn(function()
                     pcall(AccessoryEngine.UpdateStatusUI)
@@ -35307,6 +36283,439 @@ do
     })
 
     -- ===================================================================
+    -- TOWER OF HELL RAID SHOP (AUTO FREE REFRESH & AUTO BUY)
+    -- ===================================================================
+    local RaidShopLeft = SubRaid:Section({ Title = "Tower of Hell Raid Shop", Side = "Left" })
+
+    RaidEngine.RaidShopStatusLabel = RaidShopLeft:Label({
+        Title = "Raid Shop: Loading...",
+        Desc = "Every 10 Tier 6+ clears = 1 Free Refresh (Cap: 2 = 20 clears)"
+    })
+
+    function RaidEngine.GetRaidShopSnapshot()
+        local snap = {
+            ok = false,
+            banked = 0,
+            clears = 0,
+            clearsPerFree = 10,
+            maxBanked = 1,
+            freeRefreshesReady = 0,
+            totalClearsProgress = 0,
+            maxClearsProgress = 20,
+            isCapped = false,
+            silver = 0,
+            gold = 0,
+            cards = {},
+            saved = { Bought = {}, Revealed = {}, Rerolls = 0, FreeUsed = 0 },
+            recipes = {},
+        }
+        pcall(function()
+            local RS = safeRequire(ReplicatedStorage.Shared.Data.RaidShop)
+            local pd = State.PlayerData or ResolvePlayerData()
+            local data = pd and pd.Data
+            if type(RS) ~= "table" or type(data) ~= "table" then return end
+            local frCfg = type(RS.FreeReroll) == "table" and RS.FreeReroll or {}
+            local clearsPer = tonumber(frCfg.Clears) or 10
+            local maxBank = tonumber(frCfg.MaxBanked) or 1
+            local fState = (type(RS.FreeState) == "function") and RS.FreeState(data) or { Clears = 0, Banked = 0 }
+            local banked = tonumber(fState.Banked) or 0
+            local clears = tonumber(fState.Clears) or 0
+            local readyCount = banked + ((clears >= clearsPer) and 1 or 0)
+            snap.ok = true
+            snap.banked = banked
+            snap.clears = clears
+            snap.clearsPerFree = clearsPer
+            snap.maxBanked = maxBank
+            snap.freeRefreshesReady = readyCount
+            snap.totalClearsProgress = math.min((maxBank + 1) * clearsPer, (banked * clearsPer) + clears)
+            snap.maxClearsProgress = (maxBank + 1) * clearsPer
+            snap.isCapped = (banked >= maxBank and clears >= clearsPer)
+            snap.silver = (type(RS.ShardsOf) == "function") and (tonumber(RS.ShardsOf(data, "Silver")) or 0) or 0
+            snap.gold = (type(RS.ShardsOf) == "function") and (tonumber(RS.ShardsOf(data, "Gold")) or 0) or 0
+            snap.saved = (type(RS.Saved) == "function") and (RS.Saved(data) or snap.saved) or snap.saved
+            snap.cards = (type(RS.CardsOf) == "function" and LocalPlayer) and (RS.CardsOf(LocalPlayer.UserId, data) or {}) or {}
+            snap.recipes = type(data.Recipes) == "table" and data.Recipes or {}
+            snap.mod = RS
+            snap.data = data
+        end)
+        return snap
+    end
+
+    function RaidEngine.ShouldTriggerAutoRaidShop()
+        local snap = RaidEngine.GetRaidShopSnapshot()
+        if not snap.ok then return false, snap end
+        local trig = tostring(Config.AutoRaidShopTrigger or "At 2 Free Refreshes (20 Clears)")
+        if trig == "At 1 Free Refresh (10 Clears)" then
+            return snap.banked >= 1, snap
+        end
+        -- Default: "At 2 Free Refreshes (20 Clears)" -> Banked == 1 AND Clears >= 10 (cap = 2 free refreshes)
+        return snap.freeRefreshesReady >= 2, snap
+    end
+
+    function RaidEngine.BuildRaidShopSelectionSet(list)
+        local set = {}
+        if type(list) == "table" then
+            for k, v in pairs(list) do
+                local raw = (type(v) == "string") and v or ((v == true and type(k) == "string") and k or nil)
+                if raw and raw ~= "" then
+                    set[raw] = true
+                    local mapped = RaidEngine.RaidShopLabelToId[raw]
+                    if mapped then set[mapped] = true end
+                end
+            end
+        elseif type(list) == "string" and list ~= "" then
+            set[list] = true
+            local mapped = RaidEngine.RaidShopLabelToId[list]
+            if mapped then set[mapped] = true end
+        end
+        return set
+    end
+
+    function RaidEngine.IsRaidShopProximityError(msg)
+        if type(msg) ~= "string" then return false end
+        local low = msg:lower()
+        return low:find("near") ~= nil or low:find("close") ~= nil or low:find("distance") ~= nil
+            or low:find("island") ~= nil or low:find("ayo") ~= nil or low:find("trader") ~= nil
+    end
+
+    function RaidEngine.MoveNearRaidShopNpc()
+        local prox = workspace:FindFirstChild("Proximity")
+        local npc = prox and prox:FindFirstChild("RaidShop")
+        if not npc or not State.HRP then return false end
+        local part = npc:IsA("BasePart") and npc or npc:FindFirstChildWhichIsA("BasePart", true)
+        if not part then return false end
+        if (State.HRP.Position - part.Position).Magnitude <= 14 then return true end
+        -- Only relocate on Island 4 when not busy fighting/forging
+        if State.IsInRaid or State.IsAutoForging or State.CurrentMob ~= nil then return false end
+        local okMove = pcall(function()
+            if NavEngine and type(NavEngine.MoveTo) == "function" then
+                NavEngine.MoveTo(part.Position + Vector3.new(0, 3, 4), 10)
+            else
+                State.HRP.CFrame = CFrame.new(part.Position + Vector3.new(0, 3, 4))
+            end
+        end)
+        task.wait(0.25)
+        return okMove and State.HRP and (State.HRP.Position - part.Position).Magnitude <= 18
+    end
+
+    function RaidEngine.BuyWantedRaidShopItems(includeSupplies, includeRecipes)
+        if not Remotes.RaidShopBuy then return 0, "NO_REMOTE" end
+        local snap = RaidEngine.GetRaidShopSnapshot()
+        if not snap.ok or not snap.mod then return 0, "NO_DATA" end
+        local RS = snap.mod
+
+        -- 1. Reveal all unflipped cards first so any wanted card can be bought immediately
+        local needReveal = false
+        for _, card in ipairs(snap.cards) do
+            if not (snap.saved.Revealed and snap.saved.Revealed[tostring(card.Slot)] == true) then
+                needReveal = true
+                break
+            end
+        end
+        if needReveal and Remotes.RaidShopReveal then
+            local okRev, resRev = pcall(function() return Remotes.RaidShopReveal:InvokeServer("All") end)
+            if okRev and type(resRev) == "table" and resRev.Ok == false and RaidEngine.IsRaidShopProximityError(resRev.Message) then
+                return 0, "PROXIMITY_REQUIRED"
+            end
+            task.wait(0.40)
+            snap = RaidEngine.GetRaidShopSnapshot()
+            if not snap.ok then return 0, "NO_DATA" end
+        end
+
+        local boughtTotal = 0
+        local cardSet = RaidEngine.BuildRaidShopSelectionSet(Config.AutoRaidShopCards)
+
+        -- 2. Sort drawn wanted cards by Price descending so rarest ores (Frost Star / Kitsunite / Fichilliumorite / Vooite) get bought first
+        local wantedCards = {}
+        for _, card in ipairs(snap.cards) do
+            local item = card and card.Item
+            if type(item) == "table" and item.Id and cardSet[item.Id] then
+                table.insert(wantedCards, item)
+            end
+        end
+        table.sort(wantedCards, function(a, b) return (tonumber(a.Price) or 0) > (tonumber(b.Price) or 0) end)
+
+        local function buyItemCopies(item)
+            if type(item) ~= "table" or not item.Id then return nil end
+            local price = tonumber(item.Price) or 0
+            local weekly = tonumber(item.Weekly) or 1
+            local shard = tostring(item.Shard or "Silver")
+            for _ = 1, weekly do
+                if not ScriptRunning then break end
+                local curSnap = RaidEngine.GetRaidShopSnapshot()
+                if not curSnap.ok or not curSnap.data then break end
+                local already = (type(RS.BoughtThisWeek) == "function") and RS.BoughtThisWeek(curSnap.data, item.Id) or 0
+                if already >= weekly then break end
+                local bal = (type(RS.ShardsOf) == "function") and RS.ShardsOf(curSnap.data, shard) or 0
+                if bal < price then break end
+                local okB, resB = pcall(function() return Remotes.RaidShopBuy:InvokeServer(item.Id) end)
+                if okB and type(resB) == "table" then
+                    if resB.Ok then
+                        boughtTotal = boughtTotal + 1
+                        task.wait(0.68) -- Respect RaidShop.BuyCooldown = 0.6s
+                    else
+                        if RaidEngine.IsRaidShopProximityError(resB.Message) then
+                            return "PROXIMITY_REQUIRED"
+                        end
+                        break
+                    end
+                else
+                    break
+                end
+            end
+            return nil
+        end
+
+        for _, item in ipairs(wantedCards) do
+            local err = buyItemCopies(item)
+            if err == "PROXIMITY_REQUIRED" then return boughtTotal, err end
+        end
+
+        -- 3. Weekly Supplies (optional)
+        if includeSupplies then
+            local supSet = RaidEngine.BuildRaidShopSelectionSet(Config.AutoRaidShopSupplies)
+            if next(supSet) ~= nil and type(RS.Supplies) == "table" then
+                for _, item in ipairs(RS.Supplies) do
+                    if type(item) == "table" and item.Id and supSet[item.Id] then
+                        local err = buyItemCopies(item)
+                        if err == "PROXIMITY_REQUIRED" then return boughtTotal, err end
+                    end
+                end
+            end
+        end
+
+        -- 4. Gloomwarden Armor Recipes (optional, 250 Gold Shards each)
+        if includeRecipes and Config.AutoRaidShopBuyRecipes and Remotes.RaidShopBuyRecipe and type(RS.Recipes) == "table" then
+            local rPrice = tonumber(RS.Recipes.Price) or 250
+            local rShard = tostring(RS.Recipes.Shard or "Gold")
+            for _, slotName in ipairs(RS.Recipes.Slots or {}) do
+                local rName = (type(RS.RecipeName) == "function") and RS.RecipeName(slotName) or (tostring(RS.Recipes.Name or "Gloomwarden's") .. " " .. tostring(slotName))
+                local curSnap = RaidEngine.GetRaidShopSnapshot()
+                if curSnap.ok and curSnap.data and curSnap.recipes[rName] ~= true then
+                    local bal = (type(RS.ShardsOf) == "function") and RS.ShardsOf(curSnap.data, rShard) or 0
+                    if bal >= rPrice then
+                        local okR, resR = pcall(function() return Remotes.RaidShopBuyRecipe:InvokeServer(rName) end)
+                        if okR and type(resR) == "table" and resR.Ok then
+                            boughtTotal = boughtTotal + 1
+                            task.wait(0.68)
+                        elseif okR and type(resR) == "table" and RaidEngine.IsRaidShopProximityError(resR.Message) then
+                            return boughtTotal, "PROXIMITY_REQUIRED"
+                        end
+                    end
+                end
+            end
+        end
+
+        return boughtTotal, nil
+    end
+
+    function RaidEngine.RunRaidShopCycle(spendFreeRefreshes, forceManual)
+        if not ScriptRunning then return false, "Stopped" end
+        if RaidEngine.RaidShopBusy then return false, "Busy" end
+        if not forceManual and (os.clock() - (RaidEngine.LastRaidShopCycleAt or 0)) < 5.0 then
+            return false, "Cooldown"
+        end
+        if not Remotes.RaidShopBuy or not Remotes.RaidShopReroll then
+            return false, "RaidShopService unavailable"
+        end
+
+        local shouldRun, snap = RaidEngine.ShouldTriggerAutoRaidShop()
+        if not snap.ok then return false, "PlayerData not ready" end
+        if not forceManual and spendFreeRefreshes and not shouldRun then
+            return false, "Trigger not reached"
+        end
+
+        RaidEngine.RaidShopBusy = true
+        RaidEngine.LastRaidShopCycleAt = os.clock()
+        local totalBought = 0
+        local refreshesUsed = 0
+        local finalErr = nil
+
+        pcall(function()
+            -- Step 1: Flip & buy wanted items from the CURRENT shop before refreshing so we never roll over a wanted ore!
+            local b0, err0 = RaidEngine.BuyWantedRaidShopItems(true, true)
+            totalBought = totalBought + (b0 or 0)
+            if err0 == "PROXIMITY_REQUIRED" then
+                if RaidEngine.MoveNearRaidShopNpc() then
+                    b0, err0 = RaidEngine.BuyWantedRaidShopItems(true, true)
+                    totalBought = totalBought + (b0 or 0)
+                else
+                    RaidEngine.RaidShopNeedsIsland = true
+                    finalErr = "PROXIMITY_REQUIRED"
+                    return
+                end
+            end
+            RaidEngine.RaidShopNeedsIsland = false
+
+            -- Step 2: Spend ALL banked FREE refreshes (strictly Banked > 0 guard — NEVER spends Gold Shards on paid reroll!)
+            if spendFreeRefreshes then
+                for _ = 1, 3 do
+                    if not ScriptRunning then break end
+                    local cur = RaidEngine.GetRaidShopSnapshot()
+                    if not cur.ok or cur.banked <= 0 then break end
+                    local okRR, resRR = pcall(function() return Remotes.RaidShopReroll:InvokeServer() end)
+                    if okRR and type(resRR) == "table" and resRR.Ok then
+                        refreshesUsed = refreshesUsed + 1
+                        task.wait(0.55) -- Wait for Replica RaidShop/RaidShopFree update
+                        local bN, errN = RaidEngine.BuyWantedRaidShopItems(false, false)
+                        totalBought = totalBought + (bN or 0)
+                        if errN == "PROXIMITY_REQUIRED" then
+                            RaidEngine.RaidShopNeedsIsland = true
+                            finalErr = "PROXIMITY_REQUIRED"
+                            break
+                        end
+                    else
+                        if okRR and type(resRR) == "table" and RaidEngine.IsRaidShopProximityError(resRR.Message) then
+                            RaidEngine.RaidShopNeedsIsland = true
+                            finalErr = "PROXIMITY_REQUIRED"
+                        end
+                        break
+                    end
+                end
+            end
+        end)
+
+        RaidEngine.RaidShopBusy = false
+        if refreshesUsed > 0 or totalBought > 0 then
+            Notify("Raid Shop", string.format("Used %d Free Refresh%s & bought %d item%s!",
+                refreshesUsed, refreshesUsed == 1 and "" or "es",
+                totalBought, totalBought == 1 and "" or "s"), 4.0)
+        elseif forceManual then
+            if finalErr == "PROXIMITY_REQUIRED" then
+                Notify("Raid Shop", "Move closer to the Raid Trader on Island 4 to access Raid Shop.", 3.5)
+            elseif spendFreeRefreshes then
+                Notify("Raid Shop", "No Free Refreshes banked (clear 10 Tier 6+ Tower runs per Free Refresh) & no affordable wanted items.", 3.5)
+            else
+                Notify("Raid Shop", "No affordable wanted items in current Raid Shop stock.", 3.0)
+            end
+        end
+        return (finalErr == nil), finalErr
+    end
+
+    -- Background Raid Shop Status & Auto Free-Refresh Watcher
+    task.spawn(function()
+        while ScriptRunning and _G.__TheForge_RunEpoch == MY_RUN_EPOCH do
+            pcall(function()
+                local snap = RaidEngine.GetRaidShopSnapshot()
+                if RaidEngine.RaidShopStatusLabel then
+                    if snap.ok then
+                        local cardNames = {}
+                        for _, c in ipairs(snap.cards) do
+                            local id = c and c.Item and c.Item.Id
+                            if id then
+                                table.insert(cardNames, RaidEngine.RaidShopIdToLabel[id] or id)
+                            end
+                        end
+                        local capTag = snap.isCapped and " [CAP FULL!]" or ""
+                        RaidEngine.RaidShopStatusLabel:SetTitle(string.format(
+                            "Free Refreshes: %d/2 (%d/%d Clears)%s",
+                            snap.freeRefreshesReady, snap.totalClearsProgress, snap.maxClearsProgress, capTag
+                        ))
+                        RaidEngine.RaidShopStatusLabel:SetDesc(string.format(
+                            "Silver: %d | Gold: %d | Cards: %s",
+                            snap.silver, snap.gold, (#cardNames > 0) and table.concat(cardNames, ", ") or "None"
+                        ))
+                    else
+                        RaidEngine.RaidShopStatusLabel:SetTitle("Raid Shop: Waiting for PlayerData...")
+                    end
+                end
+
+                if Config.AutoRaidShop and not RaidEngine.RaidShopBusy then
+                    local shouldRun = RaidEngine.ShouldTriggerAutoRaidShop()
+                    if shouldRun then
+                        RaidEngine.RunRaidShopCycle(true, false)
+                    end
+                end
+            end)
+            task.wait(2.5)
+        end
+    end)
+
+    RaidShopLeft:Toggle({
+        Title = "Auto Refresh & Buy Raid Shop",
+        Desc = "Automatically spends Free Refreshes (never spends Gold Shards on paid reroll!), flips all 6 cards, and buys selected items on every refresh",
+        Value = Config.AutoRaidShop == true,
+        Callback = function(val) Config.AutoRaidShop = val end
+    })
+
+    RaidShopLeft:Dropdown({
+        Title = "Auto Refresh Trigger",
+        Desc = "Every 10 Tier 6+ clears = 1 Free Refresh (cap 2 = 20 clears). '20 Clears' burns both free refreshes back-to-back before clears are wasted",
+        List = { "At 2 Free Refreshes (20 Clears)", "At 1 Free Refresh (10 Clears)" },
+        Value = Config.AutoRaidShopTrigger or "At 2 Free Refreshes (20 Clears)",
+        Multi = false,
+        Callback = function(val)
+            if type(val) == "string" and val ~= "" then
+                Config.AutoRaidShopTrigger = val
+            end
+        end
+    })
+
+    RaidShopLeft:Dropdown({
+        Title = "Auto-Buy Weekly Cards (Silver & Gold)",
+        Desc = "Ores to automatically buy from the 6 flipped cards before and after each Free Refresh (rarest/highest-price ores prioritized first)",
+        List = RaidEngine.RaidShopCardLabels,
+        Value = Config.AutoRaidShopCards,
+        Multi = true,
+        Callback = function(val)
+            if type(val) == "table" then
+                Config.AutoRaidShopCards = val
+            elseif type(val) == "string" then
+                Config.AutoRaidShopCards = { val }
+            end
+        end
+    })
+
+    RaidShopLeft:Dropdown({
+        Title = "Auto-Buy Weekly Supplies",
+        Desc = "Optional weekly supplies (Molds, Tickets, Potions, Resurrection Stones, Spins) to auto-buy when affordable",
+        List = RaidEngine.RaidShopSupplyLabels,
+        Value = Config.AutoRaidShopSupplies,
+        Multi = true,
+        Callback = function(val)
+            if type(val) == "table" then
+                Config.AutoRaidShopSupplies = val
+            elseif type(val) == "string" then
+                Config.AutoRaidShopSupplies = { val }
+            end
+        end
+    })
+
+    RaidShopLeft:Toggle({
+        Title = "Auto-Buy Gloomwarden Recipes (250 Gold)",
+        Desc = "Automatically buys unowned Gloomwarden Helmet / Chestplate / Leggings recipes when you have >= 250 Gold Raid Shards",
+        Value = Config.AutoRaidShopBuyRecipes == true,
+        Callback = function(val) Config.AutoRaidShopBuyRecipes = val end
+    })
+
+    RaidShopLeft:Toggle({
+        Title = "Return to Island 4 If Blocked in Tower",
+        Desc = "Only needed if server blocks RaidShop remotes inside Tower of Hell — returns to Island 4 after a clear when capped at 20/20 clears",
+        Value = Config.AutoRaidShopReturnFromTower == true,
+        Callback = function(val) Config.AutoRaidShopReturnFromTower = val end
+    })
+
+    RaidShopLeft:Button({
+        Title = "Flip & Buy Wanted Items Now",
+        Desc = "Flips all 6 current cards and buys your selected wanted cards/supplies without using a refresh",
+        Callback = function()
+            task.spawn(function()
+                RaidEngine.RunRaidShopCycle(false, true)
+            end)
+        end
+    })
+
+    RaidShopLeft:Button({
+        Title = "Spend Free Refresh(es) & Buy Now",
+        Desc = "Buys wanted items on current shop, then spends all banked Free Refreshes (never paid!) and flips + buys after each refresh",
+        Callback = function()
+            task.spawn(function()
+                RaidEngine.RunRaidShopCycle(true, true)
+            end)
+        end
+    })
+
+    -- ===================================================================
     -- SUB-TAB 5: WEAPON SKILLS & MASTERY
     -- ===================================================================
     local SkillLeft = SubSkills:Section({ Title = "Auto Weapon Skills (Z / X)", Side = "Left" })
@@ -35333,7 +36742,22 @@ do
                 local txtB = skB and (cdB > 0.1 and string.format("%s (%.0fs)", skB.Name, math.ceil(cdB)) or (skB.Name .. " [READY]")) or "None"
                 if SkillEngine.StatusLabel then
                     SkillEngine.StatusLabel:SetTitle(string.format("Weapon: %s (Rank %d)", tostring(info.typeName), info.rank or 0))
-                    SkillEngine.StatusLabel:SetDesc(string.format("Slot A (Z): %s | Slot B (X): %s", txtA, txtB))
+                    local descLine = string.format("Slot A (Z): %s | Slot B (X): %s", txtA, txtB)
+                    if Config.AutoWeaponSkillEwalkeriteBurst then
+                        local chg = SkillEngine.GetBurstChargeState()
+                        local burstTag
+                        if SkillEngine.BurstActive then
+                            burstTag = SkillEngine.BurstPhaseText or "BURSTING"
+                        elseif not chg.hasTrait then
+                            burstTag = "Ewalkerite: Not Equipped (casting normally)"
+                        elseif chg.ready then
+                            burstTag = string.format("Ewalkerite: +%d%% MAX [BURST READY]", math.floor(chg.bonusPct))
+                        else
+                            burstTag = string.format("Ewalkerite: +%d%% / +%d%% (%.1fs left | +%g%%/s)", math.floor(chg.bonusPct), math.floor(chg.maxBonusPct), chg.remaining, chg.perSec)
+                        end
+                        descLine = descLine .. "\n" .. burstTag
+                    end
+                    SkillEngine.StatusLabel:SetDesc(descLine)
                 end
                 if SkillEngine.MasteryLabel then
                     local nScr, dScr = SkillEngine.GetMasteryScrollCounts()
@@ -35384,6 +36808,46 @@ do
         Value = Config.AutoWeaponSkillChargeRatio or 1.0,
         Rounding = 2,
         Callback = function(val) Config.AutoWeaponSkillChargeRatio = math.clamp(tonumber(val) or 1.0, 0.25, 1.0) end
+    })
+
+    SkillLeft:Toggle({
+        Title = "Ewalkerite Max-Charge Burst",
+        Desc = "Reads live server PatienceSince / PatiencePer directly off your character — holds ALL skills until +140% MAX, then unleashes a 100% max-charge burst",
+        Value = Config.AutoWeaponSkillEwalkeriteBurst == true,
+        Callback = function(val) Config.AutoWeaponSkillEwalkeriteBurst = val end
+    })
+
+    SkillLeft:Dropdown({
+        Title = "Burst Cast Order",
+        Desc = "Skill sequence to unleash at +140% MAX (note: Patience is spent on the 1st skill; Slot 2 aborts early if Slot 1 already 1-taps the mob)",
+        List = { "Slot A -> Slot B", "Slot B -> Slot A", "Slot A Only", "Slot B Only" },
+        Value = Config.AutoWeaponSkillBurstOrder or "Slot A -> Slot B",
+        Multi = false,
+        Callback = function(val)
+            if type(val) == "string" and val ~= "" then
+                Config.AutoWeaponSkillBurstOrder = val
+            end
+        end
+    })
+
+    SkillLeft:Slider({
+        Title = "Burst Min Target HP (%)",
+        Desc = "Minimum target HP% before unleashing the burst (0 = fire immediately; set 50-80% to avoid wasting a +140% nuke on low-HP mobs)",
+        Min = 0,
+        Max = 95,
+        Value = Config.AutoWeaponSkillBurstMinMobHpPct or 0,
+        Rounding = 0,
+        Callback = function(val) Config.AutoWeaponSkillBurstMinMobHpPct = math.clamp(math.floor(tonumber(val) or 0), 0, 95) end
+    })
+
+    SkillLeft:Button({
+        Title = "Fire Max-Charge Burst Now",
+        Desc = "Immediately unleashes your configured Burst Cast Order at 100% max charge",
+        Callback = function()
+            if not SkillEngine.CastBurst(State.CurrentMob, nil, true) then
+                Notify("Weapon Skills", "Burst failed — ensure weapon is equipped and a skill slot is ready.", 2.5)
+            end
+        end
     })
 
     SkillLeft:Button({
@@ -36673,17 +38137,14 @@ do
     task.defer(RuneEngine.UpdateSellStatusLabel)
 
     State.RegisterAutomationToggle("AutoSellRunes", RuneSellSection:Toggle({
-        Title = "Auto Sell Runes (Instant · Overworld)",
-        Desc = "Instantly sells unchecked (non-favorited) runes remotely on overworld islands (paused inside Dungeons; use Combat -> Dungeons -> Dungeon Auto-Sell for Dungeon ores)",
+        Title = "Auto Sell Runes (Overworld & Dungeons)",
+        Desc = "Sells unchecked (non-favorited) runes via Sell Anywhere (anywhere, including inside Dungeons) or Greedy Cey (Overworld & Dungeon Step 9)",
         Value = Config.AutoSellRunes,
         Callback = function(val)
             Config.AutoSellRunes = val
             if not val then
                 State.PendingRuneSell = false
             else
-                if AutoSellEngine and type(AutoSellEngine.NotifyDungeonRedirect) == "function" then
-                    AutoSellEngine.NotifyDungeonRedirect(true)
-                end
                 task.spawn(function()
                     RuneEngine.SellUnkeptRunes(false)
                 end)
