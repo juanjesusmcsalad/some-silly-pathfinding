@@ -619,6 +619,19 @@ local Config = {
     AutoRaidShopBuyRecipes = false, -- Automatically buys unowned Gloomwarden Armor Recipes (250 Gold Shards each)
     AutoRaidShopReturnFromTower = false, -- If inside Tower of Hell when refreshes cap and remote requires Island 4, returns to Island 4 to spend them
 
+    -- Multi-Activity AFK Farm Integration (Priority: 1. Guild Boss [6h] -> 2. Abyss [12h] -> 3. Main Farm [Tower Of Hell or Dungeons])
+    MultiActEnabled = false, -- Master toggle for unified Multi-Activity AFK Farm Orchestrator
+    MultiActMainFarm = "Tower Of Hell", -- Primary AFK farm: "Tower Of Hell" | "Dungeons" (mutually exclusive)
+    MultiActEnableGuildBoss = true, -- Priority 1: monitors 6-hour Guild Boss schedule, teleports early, waits for summon & fights
+    MultiActGuildPreSpawnMin = 3.0, -- Minutes before scheduled Guild Boss spawn to pause current farm & travel to Guild Island (0-15)
+    MultiActGuildWaitTimeoutMin = 15, -- Max minutes to wait after scheduled Guild Boss reset if no Officer/Leader summons (0 = wait indefinitely)
+    MultiActGuildNaturalWalk = true, -- Uses normal grounded walking & combat on Guild Island (no hovering, tweening, or floating!)
+    MultiActEnableAbyss = true, -- Priority 2: monitors 12-hour Abyss refresh schedule and auto-switches whenever Abyss opens
+    MultiActAbyssTargetFloor = 0, -- Floor target to mark this 12h Abyss cycle complete (0 = uses Abyss Stop Floor or 1 full run)
+    MultiActGuildDoneDay = -1, -- Persisted GuildIsland.BossDay(now) cycle ID once Guild Boss is defeated & claimed
+    MultiActAbyssDoneWeek = -1, -- Persisted Abyss.GetWeek(now) 12h cycle ID once Abyss is completed
+    MultiActInterruptedActivity = "", -- Persisted interrupted activity ("Abyss" | "") so Guild Boss cleanly resumes Abyss after kill
+
     -- Auto Quests (QuestBoard Daily/Weekly/Monthly + Sensei Moro + NPC Dailies)
     AutoClaimQuestBoard = false, -- Automatically claims completed Daily/Weekly/Monthly QuestBoard quests & milestone chests
     AutoAcceptSenseiMoro = false, -- Automatically accepts/turns in Sensei Moro quests for the current island
@@ -2897,6 +2910,101 @@ function NavEngine.PreventRaidVoidFall()
     State.HRP.AssemblyLinearVelocity = Vector3.zero
     State.HRP.AssemblyAngularVelocity = Vector3.zero
     return true
+end
+
+-- Natural grounded walking via PathfindingService + Humanoid:MoveTo (used on Guild Island so movement looks 100% legit on foot with zero tweening/hovering/noclip)
+function NavEngine.WalkNaturallyTo(targetPos, stopDist, maxSec, abortFn)
+    if not targetPos or not State.HRP or not State.Humanoid or State.Humanoid.Health <= 0 then return false end
+    stopDist = tonumber(stopDist) or 6.5
+    maxSec = tonumber(maxSec) or 14.0
+    if CombatEngine then
+        CombatEngine.ActiveStanceCF = nil
+        CombatEngine.ActiveStanceMob = nil
+        CombatEngine.LastStanceWritePos = nil
+        CombatEngine.SetHoverStance(false)
+    end
+    NavEngine.RestoreCharacterPhysics()
+    if State.HRP.Anchored then State.HRP.Anchored = false end
+    State.Humanoid.PlatformStand = false
+    State.Humanoid.AutoRotate = true
+
+    local function flatDist(a, b)
+        return Vector3.new(a.X - b.X, 0, a.Z - b.Z).Magnitude
+    end
+    if flatDist(State.HRP.Position, targetPos) <= stopDist then
+        pcall(function() State.Humanoid:Move(Vector3.zero, false) end)
+        return true
+    end
+
+    local startT = os.clock()
+    local PFS = game:GetService("PathfindingService")
+    local waypoints = nil
+    if flatDist(State.HRP.Position, targetPos) > 16.0 then
+        local okP, path = pcall(function()
+            local p = PFS:CreatePath({ AgentRadius = 2.5, AgentHeight = 5.5, AgentCanJump = true, WaypointSpacing = 6 })
+            p:ComputeAsync(State.HRP.Position, targetPos)
+            return p
+        end)
+        if okP and path and path.Status == Enum.PathStatus.Success then
+            waypoints = path:GetWaypoints()
+        end
+    end
+
+    if waypoints and #waypoints > 1 then
+        for idx = 2, #waypoints do
+            if not ScriptRunning or not State.HRP or not State.Humanoid or State.Humanoid.Health <= 0 then return false end
+            if (os.clock() - startT) >= maxSec then break end
+            if type(abortFn) == "function" and abortFn() then return false end
+            if flatDist(State.HRP.Position, targetPos) <= stopDist then
+                pcall(function() State.Humanoid:Move(Vector3.zero, false) end)
+                return true
+            end
+            local wp = waypoints[idx]
+            if wp.Action == Enum.PathWaypointAction.Jump then
+                pcall(function() State.Humanoid.Jump = true end)
+            end
+            pcall(function() State.Humanoid:MoveTo(wp.Position) end)
+            local wpStart = os.clock()
+            local lastMovePos = State.HRP.Position
+            local stuckAt = os.clock()
+            while ScriptRunning and State.HRP and State.Humanoid and State.Humanoid.Health > 0 and (os.clock() - wpStart) < 2.2 and (os.clock() - startT) < maxSec do
+                if type(abortFn) == "function" and abortFn() then return false end
+                if flatDist(State.HRP.Position, wp.Position) <= 4.5 or flatDist(State.HRP.Position, targetPos) <= stopDist then
+                    break
+                end
+                if (os.clock() - stuckAt) >= 0.75 then
+                    if flatDist(State.HRP.Position, lastMovePos) < 1.2 then
+                        pcall(function() State.Humanoid.Jump = true end)
+                    end
+                    lastMovePos = State.HRP.Position
+                    stuckAt = os.clock()
+                end
+                task.wait(0.08)
+            end
+        end
+    end
+
+    -- Direct grounded finish walk if still outside stopDist
+    local finStart = os.clock()
+    local lastPos = State.HRP.Position
+    local lastProg = os.clock()
+    while ScriptRunning and State.HRP and State.Humanoid and State.Humanoid.Health > 0 and (os.clock() - startT) < maxSec and (os.clock() - finStart) < 4.5 do
+        if type(abortFn) == "function" and abortFn() then return false end
+        if flatDist(State.HRP.Position, targetPos) <= stopDist then
+            pcall(function() State.Humanoid:Move(Vector3.zero, false) end)
+            return true
+        end
+        pcall(function() State.Humanoid:MoveTo(targetPos) end)
+        if (os.clock() - lastProg) >= 0.85 then
+            if flatDist(State.HRP.Position, lastPos) < 1.0 then
+                pcall(function() State.Humanoid.Jump = true end)
+            end
+            lastPos = State.HRP.Position
+            lastProg = os.clock()
+        end
+        task.wait(0.10)
+    end
+    return State.HRP ~= nil and flatDist(State.HRP.Position, targetPos) <= (stopDist + 3.0)
 end
 
 -- Computes target CFrame for Auto Farm Mobs ("Behind Enemy (Legit)", "Above Enemy (AC Risk)", or "Under Map (AC Risk)")
@@ -14329,6 +14437,12 @@ do
         if State.InDefenseRegen or State.InAirPotionDrink or (RaidEngine and (RaidEngine.RecoveringHP or RaidEngine.AsuraState == "HEALING")) then
             return
         end
+        if RaidEngine and type(RaidEngine.IsGuildNaturalWalkActive) == "function" and RaidEngine.IsGuildNaturalWalkActive() then
+            if CombatEngine.ActiveStanceCF or CombatEngine.HoverLockActive then
+                CombatEngine.ClearStanceLock()
+            end
+            return
+        end
         local cf = CombatEngine.ActiveStanceCF
         if not cf or not State.HRP or not NavEngine.IsValidCF(cf) then return end
         if not State.Humanoid or State.Humanoid.Health <= 0 or State.Humanoid:GetState() == Enum.HumanoidStateType.Dead then
@@ -14485,9 +14599,54 @@ function CombatEngine.EngageTargetMob(mob, opts)
     State.LastFarmedMob = mob
     CombatEngine.EnsureWeaponEquipped()
 
-    local posMode = Config.MobFarmPositionMode or "Behind Enemy (Legit)"
-    local isBehind = NavEngine.IsBehindCombatMode(posMode)
-    local usesAnchorStance = not isBehind
+    local guildNaturalWalk = RaidEngine and type(RaidEngine.IsGuildNaturalWalkActive) == "function" and RaidEngine.IsGuildNaturalWalkActive()
+    local posMode = guildNaturalWalk and "Behind Enemy (Legit)" or (Config.MobFarmPositionMode or "Behind Enemy (Legit)")
+    local isBehind = guildNaturalWalk or NavEngine.IsBehindCombatMode(posMode)
+    local usesAnchorStance = (not guildNaturalWalk) and (not isBehind)
+
+    -- Natural Walking & Grounded Combat on Guild Island: stay strictly on the ground, walk naturally via Humanoid:MoveTo / PathfindingService, never hover/tween/noclip!
+    if guildNaturalWalk then
+        CombatEngine.ClearStanceLock()
+        if State.HRP.Anchored then State.HRP.Anchored = false end
+        if not NavEngine.IsGliding then pcall(NavEngine.RestoreCharacterPhysics) end
+        State.Humanoid.PlatformStand = false
+        State.Humanoid.AutoRotate = true
+        local mH = mob:FindFirstChildOfClass("Humanoid")
+        local mPart = mob:FindFirstChild("HumanoidRootPart") or mob:FindFirstChildWhichIsA("BasePart")
+        if not mH or mH.Health <= 0 or not mPart then
+            return false, loopDelay
+        end
+        local myP = State.HRP.Position
+        local mP = mPart.Position
+        local flatVec = Vector3.new(mP.X - myP.X, 0, mP.Z - myP.Z)
+        local flatD = flatVec.Magnitude
+        local desiredMelee = math.clamp(tonumber(Config.MobFarmDistance) or 5.5, 3.0, 9.0)
+        if flatD > 26.0 then
+            -- Walk naturally around obstacles toward the boss using PathfindingService
+            NavEngine.WalkNaturallyTo(mP, desiredMelee + 4.0, 2.2, function()
+                return not mob.Parent or not mH or mH.Health <= 0 or not Config.AutoRaid
+            end)
+        elseif flatD > (desiredMelee + 2.0) then
+            -- Walk straight behind/flanking the boss on foot
+            local behindOff = -mPart.CFrame.LookVector
+            local flatBack = Vector3.new(behindOff.X, 0, behindOff.Z)
+            local goalPos = (flatBack.Magnitude > 0.1)
+                and Vector3.new(mP.X + flatBack.Unit.X * desiredMelee, mP.Y, mP.Z + flatBack.Unit.Z * desiredMelee)
+                or mP
+            pcall(function() State.Humanoid:MoveTo(goalPos) end)
+        else
+            pcall(function() State.Humanoid:Move(Vector3.zero, false) end)
+            if not CombatEngine.IsBlockingOrParrying() and flatD > 0.25 then
+                local lookAt = Vector3.new(mP.X, myP.Y, mP.Z)
+                State.HRP.CFrame = NavEngine.SafeLookAt(myP, lookAt, State.HRP.CFrame)
+            end
+        end
+        if flatD <= 14.5 then
+            CombatEngine.TrySwingWeapon(mPart)
+            return true, 0.05
+        end
+        return true, 0.08
+    end
 
     -- Clear lingering block flags whenever switching targets; keep Above-Enemy horizontal hover intact to prevent upright/horizontal bouncing
     if mob ~= CombatEngine.LastEngagedMob then
@@ -15500,6 +15659,302 @@ function RaidEngine.IsInGuildIsland()
     return ok and res == true
 end
 
+function RaidEngine.IsGuildNaturalWalkActive()
+    return Config.MultiActGuildNaturalWalk == true and RaidEngine.IsInGuildIsland()
+end
+
+-- Locates the Guild Boss waiting / summon spot (Demonic Gate / Boss arena marker) on Guild Island
+function RaidEngine.FindGuildBossWaitPos()
+    if not RaidEngine.IsInGuildIsland() then return nil end
+    local gate = workspace:FindFirstChild("Demonic Gate", true)
+        or workspace:FindFirstChild("BossSpawnLocation", true)
+        or workspace:FindFirstChild("GuildBossSpawn", true)
+    if gate then
+        local gPos = gate:IsA("BasePart") and gate.Position or (gate:IsA("Model") and gate:GetPivot().Position or nil)
+        if gPos then
+            -- Stand ~18 studs in front of the Demonic Gate (natural waiting spot)
+            local look = gate:IsA("BasePart") and gate.CFrame.LookVector or (gate:IsA("Model") and gate:GetPivot().LookVector or Vector3.new(0, 0, 1))
+            local flat = Vector3.new(look.X, 0, look.Z)
+            local dir = (flat.Magnitude > 0.1) and flat.Unit or Vector3.new(1, 0, 0)
+            local cand = gPos + dir * 18.0
+            local hit = NavEngine and NavEngine.RaycastSolidFloor and NavEngine.RaycastSolidFloor(cand + Vector3.new(0, 16, 0), Vector3.new(0, -45, 0))
+            if hit and hit.Position then
+                return Vector3.new(cand.X, hit.Position.Y + 3.2, cand.Z)
+            end
+            return gPos
+        end
+    end
+    return nil
+end
+
+function RaidEngine.FormatCountdownHMS(sec)
+    sec = math.max(0, math.floor(tonumber(sec) or 0))
+    local h = math.floor(sec / 3600)
+    local m = math.floor((sec % 3600) / 60)
+    local s = sec % 60
+    if h > 0 then
+        return string.format("%dh %02dm %02ds", h, m, s)
+    end
+    return string.format("%02dm %02ds", m, s)
+end
+
+-- Live server-synced 6-hour Guild Boss schedule evaluator (Shared.Data.GuildIsland.BossDayLength = 21600)
+function RaidEngine.GetGuildBossSchedule(forceRefresh)
+    local now = os.time()
+    pcall(function()
+        local st = workspace:GetServerTimeNow()
+        if type(st) == "number" and st > 1700000000 then now = st end
+    end)
+    local dayLen = 21600
+    pcall(function()
+        local GI = safeRequire(ReplicatedStorage.Shared.Data.GuildIsland)
+        if type(GI) == "table" and tonumber(GI.BossDayLength) and GI.BossDayLength > 0 then
+            dayLen = tonumber(GI.BossDayLength)
+        end
+    end)
+
+    local curDay = math.floor(now / dayLen)
+    local nextResetAt = (curDay + 1) * dayLen
+    local secUntilNext = math.max(0, nextResetAt - now)
+    local preSpawnSec = math.clamp(tonumber(Config.MultiActGuildPreSpawnMin) or 3.0, 0, 15) * 60
+
+    -- Check Guild membership via Replica.Data.Guild or GuildService.GetState (throttled)
+    local pd = State.PlayerData or ResolvePlayerData()
+    local gData = pd and pd.Data and pd.Data.Guild
+    local inGuild = RaidEngine.IsInGuildIsland()
+        or (type(gData) == "table" and type(gData.Id) == "string" and gData.Id ~= "")
+    if not inGuild and Remotes.GuildGetState then
+        local cNow = os.clock()
+        if forceRefresh or (cNow - (RaidEngine.LastGuildStatePollAt or 0)) >= 25.0 then
+            RaidEngine.LastGuildStatePollAt = cNow
+            local okG, gs = pcall(function() return Remotes.GuildGetState:InvokeServer() end)
+            if okG and type(gs) == "table" then
+                RaidEngine.CachedGuildState = gs
+            end
+        end
+        local cgs = RaidEngine.CachedGuildState
+        if type(cgs) == "table" and (cgs.Guild ~= nil or (type(cgs.Id) == "string" and cgs.Id ~= "") or (type(cgs.Island) == "table" and cgs.Island.Here == true)) then
+            inGuild = true
+        end
+    end
+
+    local gbs = nil
+    local liveState = nil
+    if RaidEngine.IsInGuildIsland() then
+        gbs = RaidEngine.RefreshGuildBossState(forceRefresh == true)
+        if type(gbs) == "table" then
+            liveState = gbs.State
+            if tonumber(gbs.ResetsAt) and gbs.ResetsAt > now then
+                nextResetAt = tonumber(gbs.ResetsAt)
+                secUntilNext = math.max(0, nextResetAt - now)
+            end
+            if gbs.Defeated == true then
+                -- Only mark current 6h cycle done once defeated (if we arrived early during pre-spawn for the NEXT cycle, curDay is still old)
+                if gbs.ChestClaimed == true then
+                    if Config.MultiActGuildDoneDay ~= curDay then
+                        Config.MultiActGuildDoneDay = curDay
+                        if ConfigManager and ConfigManager.ScheduleSave then ConfigManager.ScheduleSave(0.1) end
+                    end
+                else
+                    RaidEngine.GuildBossDefeatedAt = RaidEngine.GuildBossDefeatedAt or os.clock()
+                    if (os.clock() - RaidEngine.GuildBossDefeatedAt) >= 12.0 and Config.MultiActGuildDoneDay ~= curDay then
+                        Config.MultiActGuildDoneDay = curDay
+                        if ConfigManager and ConfigManager.ScheduleSave then ConfigManager.ScheduleSave(0.1) end
+                    end
+                end
+            else
+                RaidEngine.GuildBossDefeatedAt = nil
+            end
+        end
+    else
+        RaidEngine.GuildBossDefeatedAt = nil
+    end
+
+    local doneThisDay = (tonumber(Config.MultiActGuildDoneDay) == curDay)
+    local isFightingOrCountdown = (liveState == "Fighting" or liveState == "Countdown")
+    local isPreSpawn = (preSpawnSec > 0) and (secUntilNext <= preSpawnSec) and (tonumber(Config.MultiActGuildDoneDay) ~= (curDay + 1))
+    local isAvailableNow = (not doneThisDay) and (not (type(gbs) == "table" and gbs.Defeated == true))
+    local shouldPrioritize = (Config.MultiActEnableGuildBoss ~= false) and inGuild and (isFightingOrCountdown or isAvailableNow or isPreSpawn)
+
+    return {
+        enabled = Config.MultiActEnableGuildBoss ~= false,
+        inGuild = inGuild,
+        curDay = curDay,
+        dayLen = dayLen,
+        nextResetAt = nextResetAt,
+        secUntilNext = secUntilNext,
+        preSpawnSec = preSpawnSec,
+        doneThisDay = doneThisDay,
+        isPreSpawn = isPreSpawn,
+        isAvailableNow = isAvailableNow,
+        isFightingOrCountdown = isFightingOrCountdown,
+        shouldPrioritize = shouldPrioritize,
+        liveState = liveState,
+        gbs = gbs,
+    }
+end
+
+-- Live server-synced 12-hour Abyss schedule evaluator (Shared.Data.Abyss.WeekLength = 43200, WeekOrigin = 345600)
+function RaidEngine.GetAbyssSchedule(forceRefresh)
+    local now = os.time()
+    pcall(function()
+        local st = workspace:GetServerTimeNow()
+        if type(st) == "number" and st > 1700000000 then now = st end
+    end)
+    local origin = 345600
+    local weekLen = 43200
+    local entryOn = true
+    pcall(function()
+        local AD = safeRequire(ReplicatedStorage.Shared.Data.Abyss)
+        if type(AD) == "table" then
+            if tonumber(AD.WeekOrigin) then origin = tonumber(AD.WeekOrigin) end
+            if tonumber(AD.WeekLength) and AD.WeekLength > 0 then weekLen = tonumber(AD.WeekLength) end
+            if type(AD.EntryOn) == "function" then
+                entryOn = (AD.EntryOn() == true)
+            elseif AD.EntryLocked == true then
+                entryOn = false
+            end
+        end
+    end)
+
+    local curWeek = math.floor((now - origin) / weekLen)
+    local weekEndsAt = origin + (curWeek + 1) * weekLen
+
+    -- Refresh AbyssService.RF.GetInfo() periodically for authoritative Unlocked / On / Cleared / EndsAt
+    local cNow = os.clock()
+    if Remotes.AbyssGetInfo and (forceRefresh or not RaidEngine.CachedAbyssInfo or (cNow - (RaidEngine.LastAbyssInfoPollAt or 0)) >= 30.0) then
+        RaidEngine.LastAbyssInfoPollAt = cNow
+        local okA, infoA = pcall(function() return Remotes.AbyssGetInfo:InvokeServer() end)
+        if okA and type(infoA) == "table" then
+            RaidEngine.CachedAbyssInfo = infoA
+        end
+    end
+    local abInfo = RaidEngine.CachedAbyssInfo
+    if type(abInfo) == "table" then
+        if tonumber(abInfo.Week) then curWeek = tonumber(abInfo.Week) end
+        if tonumber(abInfo.EndsAt) and abInfo.EndsAt > now then weekEndsAt = tonumber(abInfo.EndsAt) end
+        if abInfo.Unlocked == false or abInfo.On == false then
+            entryOn = false
+        end
+    end
+
+    local secUntilReset = math.max(0, weekEndsAt - now)
+    local pd = State.PlayerData or ResolvePlayerData()
+    local pdAbyss = pd and pd.Data and pd.Data.Abyss
+    local clearedThisWeek = 0
+    if type(abInfo) == "table" and tonumber(abInfo.Cleared) then
+        clearedThisWeek = tonumber(abInfo.Cleared)
+    elseif type(pdAbyss) == "table" and tonumber(pdAbyss.Week) == curWeek then
+        clearedThisWeek = tonumber(pdAbyss.Cleared) or 0
+    end
+
+    local targetFloor = math.floor(tonumber(Config.MultiActAbyssTargetFloor) or 0)
+    if targetFloor <= 0 then
+        targetFloor = math.floor(tonumber(Config.AbyssStopFloor) or 0)
+    end
+    local doneThisWeek = (tonumber(Config.MultiActAbyssDoneWeek) == curWeek)
+        or (targetFloor > 0 and clearedThisWeek >= targetFloor)
+    local isAvailable = (Config.MultiActEnableAbyss ~= false) and entryOn and (not doneThisWeek)
+
+    return {
+        enabled = Config.MultiActEnableAbyss ~= false,
+        entryOn = entryOn,
+        curWeek = curWeek,
+        weekEndsAt = weekEndsAt,
+        secUntilReset = secUntilReset,
+        clearedThisWeek = clearedThisWeek,
+        targetFloor = targetFloor,
+        doneThisWeek = doneThisWeek,
+        isAvailable = isAvailable,
+    }
+end
+
+-- Evaluates strict Multi-Activity priority: 1. Guild Boss (6h) -> 2. Abyss (12h) -> 3. Main Farm (Tower Of Hell or Dungeons)
+function RaidEngine.EvaluateMultiActivityPlan(forceRefresh)
+    local gb = RaidEngine.GetGuildBossSchedule(forceRefresh)
+    local ab = RaidEngine.GetAbyssSchedule(forceRefresh)
+    local mainFarm = (Config.MultiActMainFarm == "Dungeons") and "Dungeons" or "Tower Of Hell"
+
+    if gb.shouldPrioritize then
+        local reason = gb.isFightingOrCountdown and ("Guild Boss LIVE (" .. tostring(gb.liveState) .. ")")
+            or (gb.isPreSpawn and string.format("Guild Boss Pre-Spawn (%s)", RaidEngine.FormatCountdownHMS(gb.secUntilNext))
+                or "Guild Boss Available (6h Cycle)")
+        return {
+            action = "GUILD_BOSS",
+            priority = 1,
+            label = "Guild Boss",
+            reason = reason,
+            gb = gb,
+            ab = ab,
+            mainFarm = mainFarm,
+        }
+    end
+
+    if ab.isAvailable then
+        local resumedTag = (Config.MultiActInterruptedActivity == "Abyss") and " [Resumed after Guild Boss]" or ""
+        return {
+            action = "ABYSS",
+            priority = 2,
+            label = "Abyss",
+            reason = string.format("Abyss Open (Resets in %s)%s", RaidEngine.FormatCountdownHMS(ab.secUntilReset), resumedTag),
+            gb = gb,
+            ab = ab,
+            mainFarm = mainFarm,
+        }
+    end
+
+    if mainFarm == "Dungeons" then
+        return {
+            action = "DUNGEONS",
+            priority = 3,
+            label = "Dungeons",
+            reason = "Main Farm: Eclipse Temple Dungeons",
+            gb = gb,
+            ab = ab,
+            mainFarm = mainFarm,
+        }
+    end
+
+    return {
+        action = "TOWER_OF_HELL",
+        priority = 3,
+        label = "Tower Of Hell",
+        reason = "Main Farm: Tower Of Hell",
+        gb = gb,
+        ab = ab,
+        mainFarm = mainFarm,
+    }
+end
+
+function RaidEngine.UpdateMultiActivityStatusUI(plan)
+    if not RaidEngine.MultiActStatusLabel then return end
+    pcall(function()
+        if not Config.MultiActEnabled then
+            local p = plan or RaidEngine.EvaluateMultiActivityPlan(false)
+            local gbStr = (p.gb and p.gb.inGuild)
+                and (p.gb.isAvailableNow and "READY" or ("Next: " .. RaidEngine.FormatCountdownHMS(p.gb.secUntilNext)))
+                or "No Guild"
+            local abStr = p.ab and (p.ab.isAvailable and "OPEN" or ("Reset: " .. RaidEngine.FormatCountdownHMS(p.ab.secUntilReset))) or "?"
+            RaidEngine.MultiActStatusLabel:SetTitle("Multi-Activity AFK: Disabled")
+            RaidEngine.MultiActStatusLabel:SetDesc(string.format("Main: %s | Guild Boss (6h): %s | Abyss (12h): %s",
+                tostring(Config.MultiActMainFarm or "Tower Of Hell"), gbStr, abStr))
+            return
+        end
+        local p = plan or RaidEngine.LastMultiActPlan or RaidEngine.EvaluateMultiActivityPlan(false)
+        local gbStr = (p.gb and p.gb.inGuild)
+            and ((p.gb.isFightingOrCountdown and tostring(p.gb.liveState))
+                or (p.gb.isPreSpawn and ("Pre-Spawn " .. RaidEngine.FormatCountdownHMS(p.gb.secUntilNext)))
+                or (p.gb.isAvailableNow and "READY")
+                or ("Done -> " .. RaidEngine.FormatCountdownHMS(p.gb.secUntilNext)))
+            or "Not in Guild"
+        local abStr = p.ab and ((p.ab.isAvailable and ("OPEN (Fl." .. tostring(p.ab.clearedThisWeek) .. ")"))
+            or ("Done -> " .. RaidEngine.FormatCountdownHMS(p.ab.secUntilReset))) or "?"
+        RaidEngine.MultiActStatusLabel:SetTitle(string.format("[P%d] Active: %s", p.priority or 3, tostring(p.label or "Idle")))
+        RaidEngine.MultiActStatusLabel:SetDesc(string.format("%s | Guild(6h): %s | Abyss(12h): %s",
+            tostring(p.reason or ""), gbStr, abStr))
+    end)
+end
+
 function RaidEngine.RefreshGuildBossState(force)
     if not RaidEngine.IsInGuildIsland() then
         RaidEngine.GuildBossState = nil
@@ -16349,6 +16804,12 @@ end
 function RaidEngine.ShouldStopAbyss(floorNum, isClearedCardOffer)
     if not ScriptRunning or not Config.AutoRaid then return false end
     local stopFloor = math.floor(tonumber(Config.AbyssStopFloor) or 0)
+    if Config.MultiActEnabled then
+        local maTarget = math.floor(tonumber(Config.MultiActAbyssTargetFloor) or 0)
+        if maTarget > 0 and (stopFloor <= 0 or maTarget < stopFloor) then
+            stopFloor = maTarget
+        end
+    end
     if stopFloor <= 0 or not RaidEngine.IsInAbyssRun() then return false end
     if RaidEngine.PendingAbyssLeave then return true end
     local f = tonumber(floorNum) or RaidEngine.GetCurrentAbyssFloor() or 0
@@ -17083,7 +17544,13 @@ function RaidEngine.HandleBossChestsAndGates()
                 local prompt = inst:FindFirstChildWhichIsA("ProximityPrompt", true)
                 if prompt and prompt.Enabled then
                     if State.HRP.Anchored then State.HRP.Anchored = false end
-                    if NavEngine.NavigateTo(CFrame.new(pos + Vector3.new(0, 2.5, 0)), false) then
+                    local reachedChest = false
+                    if RaidEngine.IsGuildNaturalWalkActive() then
+                        reachedChest = NavEngine.WalkNaturallyTo(pos, 7.0, 12.0)
+                    else
+                        reachedChest = NavEngine.NavigateTo(CFrame.new(pos + Vector3.new(0, 2.5, 0)), false)
+                    end
+                    if reachedChest then
                         local lastTrig = State.LastPromptTrigger[inst] or 0
                         if (now - lastTrig) >= 2.0 then
                             State.LastPromptTrigger[inst] = now
@@ -17879,7 +18346,16 @@ function RaidEngine.CreateAndStartParty(mode, tier, activateNow, isAuto)
             local rem = math.max(0, math.ceil((tonumber(gbs.CountdownEndsAt) or srvNow) - srvNow))
             return true, string.format("Guild Boss Awakening (%ds)...", rem)
         elseif gbs.Defeated then
-            if Config.GuildBossAutoLeaveAfterKill and gbs.ChestClaimed and Remotes.GuildLeave then
+            if (Config.GuildBossAutoLeaveAfterKill or Config.MultiActEnabled) and gbs.ChestClaimed and Remotes.GuildLeave then
+                local schedNow = RaidEngine.GetGuildBossSchedule(false)
+                if Config.MultiActEnabled and schedNow and schedNow.isPreSpawn then
+                    -- Arrived early during pre-spawn window for the NEXT 6h cycle: stay on Guild Island & wait for reset!
+                    return false, string.format("Pre-Spawn Wait: Next Boss in %s...", RaidEngine.FormatCountdownHMS(schedNow.secUntilNext))
+                end
+                if Config.MultiActEnabled and schedNow then
+                    Config.MultiActGuildDoneDay = schedNow.curDay
+                    if ConfigManager and ConfigManager.Save then pcall(ConfigManager.Save) end
+                end
                 if Config.AutoExecOnTeleport and MiscEngine and type(MiscEngine.QueueOnTeleportNow) == "function" then
                     pcall(MiscEngine.QueueOnTeleportNow, false)
                 end
@@ -17893,6 +18369,12 @@ function RaidEngine.CreateAndStartParty(mode, tier, activateNow, isAuto)
         elseif srvNow < (tonumber(gbs.RetryAt) or 0) then
             return false, string.format("Guild Boss Resting (%ds)", math.ceil((tonumber(gbs.RetryAt) or srvNow) - srvNow))
         elseif gbs.CanSummon and Remotes.GuildSummonBoss then
+            if RaidEngine.IsGuildNaturalWalkActive() then
+                local waitPos = RaidEngine.FindGuildBossWaitPos()
+                if waitPos and State.HRP and (waitPos - State.HRP.Position).Magnitude > 14.0 then
+                    NavEngine.WalkNaturallyTo(waitPos, 10.0, 6.0)
+                end
+            end
             if (now - (RaidEngine.LastGuildSummonAt or 0)) >= 6.0 then
                 RaidEngine.LastGuildSummonAt = now
                 local okS, resS = pcall(function() return Remotes.GuildSummonBoss:InvokeServer() end)
@@ -17903,6 +18385,12 @@ function RaidEngine.CreateAndStartParty(mode, tier, activateNow, isAuto)
             end
             return false, "Summoning Guild Boss..."
         else
+            if RaidEngine.IsGuildNaturalWalkActive() then
+                local waitPos = RaidEngine.FindGuildBossWaitPos()
+                if waitPos and State.HRP and (waitPos - State.HRP.Position).Magnitude > 14.0 then
+                    NavEngine.WalkNaturallyTo(waitPos, 10.0, 6.0)
+                end
+            end
             return false, "Waiting for Officer/Leader to summon Guild Boss..."
         end
     end
@@ -18568,6 +19056,34 @@ do
                 end
 
                 local wantRetry = isRerollRestart or (isDungeonEnd and (Config.DungeonAutoRetry ~= false) or Config.AutoRaidRetry)
+                -- Multi-Activity Integration hook: mark Abyss complete for this 12h cycle, or yield Retry immediately when a higher-priority activity is due!
+                if Config.MultiActEnabled and not isRerollRestart then
+                    if isAbyssEnd then
+                        local abEnd = RaidEngine.GetAbyssSchedule(true)
+                        if abEnd and abEnd.curWeek then
+                            Config.MultiActAbyssDoneWeek = abEnd.curWeek
+                        end
+                        Config.MultiActInterruptedActivity = ""
+                        if ConfigManager and ConfigManager.Save then pcall(ConfigManager.Save) end
+                        wantRetry = false
+                        RaidEngine.Notify("Multi-Activity AFK", "Abyss cycle finished -> Returning to resume next priority!", 3.5)
+                        if Remotes.RaidGoToIsland then
+                            goToIslandWithQueue()
+                            return
+                        end
+                    elseif isTowerEnd or isDungeonEnd then
+                        local maPlan = RaidEngine.EvaluateMultiActivityPlan(true)
+                        local expectedNow = isDungeonEnd and "DUNGEONS" or "TOWER_OF_HELL"
+                        if maPlan and maPlan.action ~= expectedNow then
+                            wantRetry = false
+                            RaidEngine.Notify("Multi-Activity AFK", string.format("Switching to %s (%s) -> Returning to Island!", tostring(maPlan.label), tostring(maPlan.reason)), 3.5)
+                            if Remotes.RaidGoToIsland then
+                                goToIslandWithQueue()
+                                return
+                            end
+                        end
+                    end
+                end
                 local isOverworldBossEnd = (not isTowerEnd) and (not inTowerPlace) and (not isAbyssEnd) and (not isDungeonEnd)
                 if isOverworldBossEnd then
                     -- Overworld Boss Arenas (Asura's Incarnate / Golem / Skeleton King) handle return & next-target routing via RaidEngine main loop;
@@ -23512,11 +24028,18 @@ task.spawn(function()
                         end
                     end
 
-                    -- 2. If Boss applied purple/frozen HP corruption (e.g. Galaxite Behemoth) or Escape Collapse is active, skip air regen!
+                    -- 2. If Boss applied purple/frozen HP corruption (e.g. Galaxite Behemoth) or Escape Collapse or Guild Natural Walk is active, skip air regen!
                     local dStepNow = inDungeonRun and (tonumber(workspace:GetAttribute("DungeonStep")) or 0) or 0
                     local dCutNow = inDungeonRun and workspace:GetAttribute("DungeonCutscene") or nil
                     local dungeonSkipRegen = inDungeonRun and (dStepNow == 6 or (dCutNow ~= nil and dCutNow ~= false and dCutNow ~= ""))
-                    local lowHpFallbackOn = inDungeonRun and (Config.DungeonLowHpFallback ~= false) or ((not inDungeonRun) and (Config.RaidLowHpFallback == true))
+                    local guildGroundedOnly = RaidEngine.IsGuildNaturalWalkActive()
+                    local lowHpFallbackOn = (not guildGroundedOnly) and (inDungeonRun and (Config.DungeonLowHpFallback ~= false) or ((not inDungeonRun) and (Config.RaidLowHpFallback == true)))
+                    if guildGroundedOnly and Config.RaidAutoUseHealthPots ~= false then
+                        local gEnterHp = math.clamp(tonumber(Config.RaidFallbackEnterHP) or 35, 5, 90)
+                        if hpPct <= gEnterHp and State.PotionEngine and type(State.PotionEngine.UseBestHealthPotion) == "function" then
+                            pcall(State.PotionEngine.UseBestHealthPotion, false)
+                        end
+                    end
                     if isCorrupted or dungeonSkipRegen then
                         if RaidEngine.RecoveringHP or RaidEngine.SkyAnchorCF then
                             if not inDungeonRun or (dStepNow ~= 6 and not RaidEngine.DungeonSuppressAttack) then
@@ -23988,6 +24511,263 @@ task.spawn(function()
 end)
 
 -- ===================================================================
+-- 10B. MULTI-ACTIVITY AFK FARM ORCHESTRATOR (Guild Boss [6h] -> Abyss [12h] -> Main Farm)
+-- ===================================================================
+function RaidEngine.SyncMultiActToggles(wantRaid, wantDungeon, raidModeStr)
+    local changed = false
+    if wantDungeon then wantRaid = false end
+    if Config.AutoDungeon ~= (wantDungeon == true) then
+        Config.AutoDungeon = (wantDungeon == true)
+        changed = true
+        if RaidEngine.AutoDungeonToggle and RaidEngine.AutoDungeonToggle.SetValue then
+            pcall(function() RaidEngine.AutoDungeonToggle:SetValue(Config.AutoDungeon, true) end)
+        end
+    end
+    if Config.AutoRaid ~= (wantRaid == true) then
+        Config.AutoRaid = (wantRaid == true)
+        changed = true
+        if RaidEngine.AutoRaidToggle and RaidEngine.AutoRaidToggle.SetValue then
+            pcall(function() RaidEngine.AutoRaidToggle:SetValue(Config.AutoRaid, true) end)
+        end
+    end
+    if type(raidModeStr) == "string" and raidModeStr ~= "" then
+        local norm = RaidEngine.NormalizeMode(raidModeStr)
+        if RaidEngine.NormalizeMode(Config.RaidMode) ~= norm then
+            Config.RaidMode = norm
+            changed = true
+            if RaidEngine.ModeDropdown and RaidEngine.ModeDropdown.SetValue then
+                RaidEngine._SyncingModeDropdown = true
+                pcall(function() RaidEngine.ModeDropdown:SetValue(RaidEngine.FormatModeLabel(norm), true) end)
+                RaidEngine._SyncingModeDropdown = false
+            end
+        end
+    end
+    if changed and ConfigManager and ConfigManager.ScheduleSave then
+        ConfigManager.ScheduleSave(0.15)
+    end
+end
+
+function RaidEngine.FlushAndQueueTeleport()
+    if Config.AutoSaveConfig ~= false and ConfigManager and type(ConfigManager.Save) == "function" then
+        pcall(ConfigManager.Save)
+    end
+    if Config.AutoExecOnTeleport and MiscEngine and type(MiscEngine.QueueOnTeleportNow) == "function" then
+        pcall(MiscEngine.QueueOnTeleportNow, false)
+    end
+end
+
+function RaidEngine.StepMultiActivityOrchestrator()
+    local plan = RaidEngine.EvaluateMultiActivityPlan(false)
+    RaidEngine.LastMultiActPlan = plan
+    RaidEngine.UpdateMultiActivityStatusUI(plan)
+    if not Config.MultiActEnabled then
+        RaidEngine.MultiActGuildArrivedAt = nil
+        return
+    end
+
+    local now = os.clock()
+    local inGuild = RaidEngine.IsInGuildIsland()
+    local inDungeon = RaidEngine.IsInDungeonRun()
+    local inAbyssRun = RaidEngine.IsInAbyssRun()
+    local inAbyssLobby = RaidEngine.IsInAbyssLobby()
+    local inTowerRun = (not inDungeon) and (not inAbyssRun) and (not inGuild)
+        and (RaidEngine.RaidPlaceSet[game.PlaceId] == true or workspace:FindFirstChild("RaidLevels") ~= nil)
+    local inBossArena = (not inGuild) and (not inDungeon) and (not inAbyssRun) and (RaidEngine.GetActiveBossArena() ~= nil)
+
+    -- Pause AutoMine / AutoMobFarm cleanly while Multi-Activity AFK owns routing
+    if Config.AutoMine then
+        Config.AutoMine = false
+        if MiningEngine and MiningEngine.AutoMineToggle and MiningEngine.AutoMineToggle.SetValue then
+            pcall(function() MiningEngine.AutoMineToggle:SetValue(false, true) end)
+        end
+    end
+    if Config.AutoMobFarm then
+        Config.AutoMobFarm = false
+        if CombatEngine and CombatEngine.AutoMobFarmToggle and CombatEngine.AutoMobFarmToggle.SetValue then
+            pcall(function() CombatEngine.AutoMobFarmToggle:SetValue(false, true) end)
+        end
+    end
+
+    -- =================================================================
+    -- PRIORITY 1: GUILD BOSS (6-Hour Schedule + Pre-Spawn Early Travel)
+    -- =================================================================
+    if plan.action == "GUILD_BOSS" then
+        -- Suspend ticket-farm overrides while routing to Guild Boss
+        if Config.AutoAsuraToTower then Config.AutoAsuraToTower = false end
+        if Config.MultiWorldTicketFarm then Config.MultiWorldTicketFarm = false end
+
+        if inGuild then
+            RaidEngine.MultiActGuildArrivedAt = RaidEngine.MultiActGuildArrivedAt or now
+            Config.RaidAutoCreateStart = true
+            Config.GuildBossAutoLeaveAfterKill = true
+            RaidEngine.SyncMultiActToggles(true, false, "Guild Boss")
+
+            -- Wait-timeout guard if no Officer/Leader summons after scheduled reset
+            local gb = plan.gb
+            local waitLimitMin = math.max(0, math.floor(tonumber(Config.MultiActGuildWaitTimeoutMin) or 0))
+            if waitLimitMin > 0 and gb and not gb.isFightingOrCountdown and not gb.isPreSpawn then
+                local waitSince = RaidEngine.MultiActGuildPostResetAt or RaidEngine.MultiActGuildArrivedAt or now
+                if not RaidEngine.MultiActGuildPostResetAt then
+                    RaidEngine.MultiActGuildPostResetAt = now
+                end
+                if (now - waitSince) >= (waitLimitMin * 60) then
+                    Config.MultiActGuildDoneDay = gb.curDay
+                    RaidEngine.MultiActGuildArrivedAt = nil
+                    RaidEngine.MultiActGuildPostResetAt = nil
+                    RaidEngine.FlushAndQueueTeleport()
+                    RaidEngine.Notify("Multi-Activity AFK", string.format("Guild Boss not summoned within %dm -> Returning to resume farm!", waitLimitMin), 4.0)
+                    if Remotes.GuildLeave then
+                        pcall(function() Remotes.GuildLeave:InvokeServer() end)
+                    end
+                    return
+                end
+            elseif gb and (gb.isPreSpawn or gb.isFightingOrCountdown) then
+                RaidEngine.MultiActGuildPostResetAt = nil
+            end
+            return
+        end
+
+        RaidEngine.MultiActGuildArrivedAt = nil
+        RaidEngine.MultiActGuildPostResetAt = nil
+
+        -- If currently in Abyss, record interrupted state so we resume Abyss after Guild Boss!
+        if inAbyssRun or inAbyssLobby then
+            if Config.MultiActInterruptedActivity ~= "Abyss" then
+                Config.MultiActInterruptedActivity = "Abyss"
+                if ConfigManager and ConfigManager.Save then pcall(ConfigManager.Save) end
+            end
+            if (now - (RaidEngine.LastMultiActSwitchAt or 0)) >= 4.0 then
+                RaidEngine.LastMultiActSwitchAt = now
+                RaidEngine.Notify("Multi-Activity AFK", "Pausing Abyss for Guild Boss (Priority 1)!", 3.5)
+                RaidEngine.SyncMultiActToggles(false, false, "Guild Boss")
+                if inAbyssRun then
+                    RaidEngine.LeaveRun(true)
+                elseif inAbyssLobby then
+                    -- Exit Abyss Lobby to main island, or travel directly if GuildTravel works from lobby
+                    if Remotes.GuildTravel then
+                        RaidEngine.FlushAndQueueTeleport()
+                        local okDirect, resDirect = pcall(function() return Remotes.GuildTravel:InvokeServer() end)
+                        if okDirect and resDirect ~= false then return end
+                    end
+                    RaidEngine.CreateAndStartParty("Guild Boss", Config.RaidTier, true, false)
+                end
+            end
+            return
+        end
+
+        -- If currently inside Tower Of Hell, Eclipse Temple Dungeon, or an Overworld Boss Arena -> exit cleanly to Island first!
+        if inDungeon or inTowerRun or inBossArena then
+            if (now - (RaidEngine.LastMultiActSwitchAt or 0)) >= 4.5 then
+                RaidEngine.LastMultiActSwitchAt = now
+                RaidEngine.Notify("Multi-Activity AFK", string.format("Pausing %s for Guild Boss (%s)!", inDungeon and "Dungeon" or "Tower/Boss", tostring(plan.reason)), 3.5)
+                RaidEngine.SyncMultiActToggles(false, false, "Guild Boss")
+                RaidEngine.FlushAndQueueTeleport()
+                RaidEngine.LeaveRun(false)
+            end
+            return
+        end
+
+        -- On Main Island: travel to Guild Island via RaidEngine ("Guild Boss" mode handles TravelToIsland + potion pre-stock)
+        Config.RaidAutoCreateStart = true
+        Config.GuildBossAutoLeaveAfterKill = true
+        RaidEngine.SyncMultiActToggles(true, false, "Guild Boss")
+        return
+    end
+
+    -- Not in Guild Boss priority anymore: if still sitting on Guild Island, leave cleanly back to Main Island!
+    RaidEngine.MultiActGuildArrivedAt = nil
+    RaidEngine.MultiActGuildPostResetAt = nil
+    if inGuild then
+        if (now - (RaidEngine.LastMultiActSwitchAt or 0)) >= 4.5 then
+            RaidEngine.LastMultiActSwitchAt = now
+            RaidEngine.Notify("Multi-Activity AFK", "Guild Boss done -> Leaving Guild Island to resume " .. tostring(plan.label) .. "!", 3.5)
+            RaidEngine.FlushAndQueueTeleport()
+            if Remotes.GuildLeave then
+                pcall(function() Remotes.GuildLeave:InvokeServer() end)
+            end
+        end
+        return
+    end
+
+    -- =================================================================
+    -- PRIORITY 2: ABYSS (12-Hour Schedule)
+    -- =================================================================
+    if plan.action == "ABYSS" then
+        if inDungeon or inTowerRun or inBossArena then
+            if (now - (RaidEngine.LastMultiActSwitchAt or 0)) >= 4.5 then
+                RaidEngine.LastMultiActSwitchAt = now
+                RaidEngine.Notify("Multi-Activity AFK", "Abyss opened (12h refresh) -> Pausing Main Farm to switch to Abyss!", 3.5)
+                RaidEngine.SyncMultiActToggles(false, false, "Abyss")
+                RaidEngine.FlushAndQueueTeleport()
+                RaidEngine.LeaveRun(false)
+            end
+            return
+        end
+
+        if Config.AutoAsuraToTower then Config.AutoAsuraToTower = false end
+        if Config.MultiWorldTicketFarm then Config.MultiWorldTicketFarm = false end
+        Config.RaidAutoCreateStart = true
+        RaidEngine.SyncMultiActToggles(true, false, "Abyss")
+        return
+    end
+
+    -- =================================================================
+    -- PRIORITY 3: MAIN FARM (Tower Of Hell OR Dungeons — Mutually Exclusive)
+    -- =================================================================
+    if Config.MultiActInterruptedActivity ~= "" then
+        Config.MultiActInterruptedActivity = ""
+        if ConfigManager and ConfigManager.ScheduleSave then ConfigManager.ScheduleSave(0.2) end
+    end
+
+    if plan.action == "DUNGEONS" then
+        if inAbyssRun or inTowerRun or inBossArena then
+            if (now - (RaidEngine.LastMultiActSwitchAt or 0)) >= 4.5 then
+                RaidEngine.LastMultiActSwitchAt = now
+                RaidEngine.SyncMultiActToggles(false, true)
+                RaidEngine.FlushAndQueueTeleport()
+                RaidEngine.LeaveRun(false)
+            end
+            return
+        end
+        if inAbyssLobby then
+            if (now - (RaidEngine.LastMultiActSwitchAt or 0)) >= 4.5 then
+                RaidEngine.LastMultiActSwitchAt = now
+                -- Exit Abyss Lobby back to Main Island so Matchmaking/Dungeon can queue
+                RaidEngine.CreateAndStartParty("Eclipse Temple", 1, true, true)
+            end
+            return
+        end
+        Config.DungeonAutoEnterLobby = true
+        RaidEngine.SyncMultiActToggles(false, true)
+        return
+    end
+
+    -- Main Farm == "Tower Of Hell"
+    if inDungeon or inAbyssRun then
+        if (now - (RaidEngine.LastMultiActSwitchAt or 0)) >= 4.5 then
+            RaidEngine.LastMultiActSwitchAt = now
+            RaidEngine.SyncMultiActToggles(true, false, "Tower Of Hell")
+            RaidEngine.FlushAndQueueTeleport()
+            RaidEngine.LeaveRun(false)
+        end
+        return
+    end
+    Config.RaidAutoCreateStart = true
+    RaidEngine.SyncMultiActToggles(true, false, "Tower Of Hell")
+end
+
+-- Background Multi-Activity Scheduler Loop (runs every 1.5s; updates live countdowns even when disabled)
+task.spawn(function()
+    while ScriptRunning and _G.__TheForge_RunEpoch == MY_RUN_EPOCH do
+        local okMa, errMa = pcall(RaidEngine.StepMultiActivityOrchestrator)
+        if not okMa then
+            warn("[The Forge Multi-Activity Orchestrator]:", errMa)
+        end
+        task.wait(1.5)
+    end
+end)
+
+-- ===================================================================
 -- 11. CHARACTER & UTILITY HOOKS (WalkSpeed & Movement)
 -- ===================================================================
 do
@@ -24107,7 +24887,8 @@ do
         local defenseSkyRegen = State.InDefenseRegen and MiningEngine and MiningEngine.DefenseSkyAnchorCF ~= nil
         local airPotionDrink = State.InAirPotionDrink and State.PotionEngine and State.PotionEngine.DrinkSkyAnchorCF ~= nil
         local isAlive = State.Humanoid and State.Humanoid.Health > 0
-        local shouldNoclip = isAlive and (Config.Noclip or (NavEngine and NavEngine.IsGliding) or underMapActive or hoverActive or sunkenMining or defenseSkyRegen or airPotionDrink)
+        local guildNaturalWalk = RaidEngine and type(RaidEngine.IsGuildNaturalWalkActive) == "function" and RaidEngine.IsGuildNaturalWalkActive()
+        local shouldNoclip = isAlive and (not guildNaturalWalk) and (Config.Noclip or (NavEngine and NavEngine.IsGliding) or underMapActive or hoverActive or sunkenMining or defenseSkyRegen or airPotionDrink)
         if shouldNoclip and State.Character then
             wasNoclip = true
             for _, part in ipairs(State.Character:GetDescendants()) do
@@ -26819,6 +27600,7 @@ function PotionEngine.RunAutoUseCycle(forceNow, allowDuringShop, skipRestoreTool
     pcall(function()
         local alreadyInSky = (RaidEngine and RaidEngine.SkyAnchorCF ~= nil)
             or (MiningEngine and MiningEngine.DefenseSkyAnchorCF ~= nil)
+            or (RaidEngine and type(RaidEngine.IsGuildNaturalWalkActive) == "function" and RaidEngine.IsGuildNaturalWalkActive())
         local inSafeLobby = RaidEngine and type(RaidEngine.IsInAbyssLobby) == "function" and RaidEngine.IsInAbyssLobby()
         local inDungeon = RaidEngine and type(RaidEngine.IsInDungeonRun) == "function" and RaidEngine.IsInDungeonRun()
         local raidEndedNow = RaidEngine and RaidEngine.IsEnded == true
@@ -27046,6 +27828,7 @@ function PotionEngine.RunCombatDamageUseCycle(allowDuringShop, skipRestoreTool)
     pcall(function()
         local alreadyInSky = (RaidEngine and RaidEngine.SkyAnchorCF ~= nil)
             or (MiningEngine and MiningEngine.DefenseSkyAnchorCF ~= nil)
+            or (RaidEngine and type(RaidEngine.IsGuildNaturalWalkActive) == "function" and RaidEngine.IsGuildNaturalWalkActive())
         local inSafeLobby = RaidEngine and type(RaidEngine.IsInAbyssLobby) == "function" and RaidEngine.IsInAbyssLobby()
         if RaidEngine and RaidEngine.IsEnded == true then return end
         local nearCount = (State.HRP and CombatEngine and type(CombatEngine.GetNearbyMobs) == "function")
@@ -27127,6 +27910,7 @@ function PotionEngine.RunCombatHealthUseCycle()
     pcall(function()
         local alreadyInSky = (RaidEngine and RaidEngine.SkyAnchorCF ~= nil)
             or (MiningEngine and MiningEngine.DefenseSkyAnchorCF ~= nil)
+            or (RaidEngine and type(RaidEngine.IsGuildNaturalWalkActive) == "function" and RaidEngine.IsGuildNaturalWalkActive())
         local inSafeLobby = RaidEngine and type(RaidEngine.IsInAbyssLobby) == "function" and RaidEngine.IsInAbyssLobby()
         if RaidEngine and RaidEngine.IsEnded == true then return end
         local nearCount = (State.HRP and CombatEngine and type(CombatEngine.GetNearbyMobs) == "function")
@@ -37757,7 +38541,203 @@ do
     pcall(RaidEngine.UpdateDungeonPeekStatusUI)
 end
 
--- TAB 4: SELLING (SubTabs: Ores & Armor, Runes & Loot, Potions & Shop)
+-- TAB 4: MULTI-ACTIVITY AFK INTEGRATION (Unified Priority Orchestrator: Guild Boss [6h] -> Abyss [12h] -> Main Farm)
+do
+    local MultiActTab = Window:Tab({ Title = "Multi-Activity", Icon = "layers" })
+    local MultiLeft = MultiActTab:Section({ Title = "Orchestrator & Main Farm", Side = "Left" })
+    local MultiSchedLeft = MultiActTab:Section({ Title = "Priority Order & Actions", Side = "Left" })
+    local MultiGuildRight = MultiActTab:Section({ Title = "Priority 1: Guild Boss (6h Schedule)", Side = "Right" })
+    local MultiAbyssRight = MultiActTab:Section({ Title = "Priority 2: Abyss (12h Schedule)", Side = "Right" })
+
+    RaidEngine.MultiActStatusLabel = MultiLeft:Label({
+        Title = "Multi-Activity AFK: Disabled",
+        Desc = "Monitors 6h Guild Boss & 12h Abyss schedules and manages your Main Farm automatically"
+    })
+
+    RaidEngine.MultiActToggle = MultiLeft:Toggle({
+        Title = "Enable Multi-Activity AFK Farm",
+        Desc = "Automatically switches between Guild Boss (P1), Abyss (P2), and your Main Farm (P3) across teleports without manual intervention",
+        Value = Config.MultiActEnabled,
+        IgnoreConfig = true,
+        Callback = function(val)
+            Config.MultiActEnabled = (val == true)
+            if val then
+                RaidEngine.LastMultiActSwitchAt = 0
+                task.spawn(function()
+                    pcall(RaidEngine.StepMultiActivityOrchestrator)
+                end)
+                Notify("Multi-Activity AFK", "Enabled! Priority: Guild Boss (6h) -> Abyss (12h) -> " .. tostring(Config.MultiActMainFarm or "Tower Of Hell"), 3.5)
+            else
+                RaidEngine.MultiActGuildArrivedAt = nil
+                RaidEngine.MultiActGuildPostResetAt = nil
+                RaidEngine.UpdateMultiActivityStatusUI()
+            end
+            if ConfigManager and ConfigManager.ScheduleSave then ConfigManager.ScheduleSave(0.15) end
+        end
+    })
+
+    MultiLeft:Dropdown({
+        Title = "Primary Main Farm (Priority 3)",
+        Desc = "Select either Tower Of Hell or Dungeons as your primary AFK farm (mutually exclusive — never runs both simultaneously)",
+        List = { "Tower Of Hell", "Dungeons" },
+        Value = (Config.MultiActMainFarm == "Dungeons") and "Dungeons" or "Tower Of Hell",
+        IgnoreConfig = true,
+        Callback = function(val)
+            local chosen = (val == "Dungeons") and "Dungeons" or "Tower Of Hell"
+            Config.MultiActMainFarm = chosen
+            if Config.MultiActEnabled then
+                RaidEngine.LastMultiActSwitchAt = 0
+                task.spawn(function()
+                    pcall(RaidEngine.StepMultiActivityOrchestrator)
+                end)
+            else
+                RaidEngine.UpdateMultiActivityStatusUI()
+            end
+            if ConfigManager and ConfigManager.ScheduleSave then ConfigManager.ScheduleSave(0.15) end
+        end
+    })
+
+    MultiSchedLeft:Label({
+        Title = "Strict Activity Priority",
+        Desc = "1. Guild Boss (6h) — Highest priority; interrupts Abyss & Main Farm\n2. Abyss (12h) — Second priority whenever open; resumes after Guild Boss\n3. Main Farm — Tower Of Hell or Dungeons (uses your tuned Combat settings)"
+    })
+
+    MultiSchedLeft:Button({
+        Title = "Sync Live Schedules Now",
+        Desc = "Refreshes server Guild Boss (6h) & Abyss (12h) timers immediately",
+        Callback = function()
+            task.spawn(function()
+                local p = RaidEngine.EvaluateMultiActivityPlan(true)
+                RaidEngine.LastMultiActPlan = p
+                RaidEngine.UpdateMultiActivityStatusUI(p)
+                Notify("Multi-Activity Sync", string.format("Active Target: [P%d] %s (%s)", p.priority or 3, tostring(p.label), tostring(p.reason)), 3.5)
+            end)
+        end
+    })
+
+    MultiSchedLeft:Button({
+        Title = "Reset Current Cycle Completion Flags",
+        Desc = "Clears this cycle's Guild Boss / Abyss done markers so the orchestrator can re-enter them immediately",
+        Callback = function()
+            Config.MultiActGuildDoneDay = -1
+            Config.MultiActAbyssDoneWeek = -1
+            Config.MultiActInterruptedActivity = ""
+            RaidEngine.MultiActGuildArrivedAt = nil
+            RaidEngine.MultiActGuildPostResetAt = nil
+            if ConfigManager and ConfigManager.ScheduleSave then ConfigManager.ScheduleSave(0.1) end
+            local p = RaidEngine.EvaluateMultiActivityPlan(true)
+            RaidEngine.UpdateMultiActivityStatusUI(p)
+            Notify("Multi-Activity AFK", "Reset Guild Boss & Abyss cycle completion flags!", 3.0)
+        end
+    })
+
+    MultiSchedLeft:Button({
+        Title = "Travel to Guild Island Now",
+        Desc = "Immediately saves config, queues auto-exec, and travels to Guild Island",
+        Callback = function()
+            task.spawn(function()
+                if not Remotes.GuildTravel then
+                    Notify("Guild Island", "GuildService.TravelToIsland remote unavailable.", 3.0)
+                    return
+                end
+                RaidEngine.FlushAndQueueTeleport()
+                local ok, res = pcall(function() return Remotes.GuildTravel:InvokeServer() end)
+                Notify("Guild Island", (ok and res ~= false) and "Traveling to Guild Island..." or "Travel failed (make sure you are in a Guild and off cooldown).", 3.0)
+            end)
+        end
+    })
+
+    -- Right Column: Priority 1 — Guild Boss (6h) + Natural Walking & Combat
+    MultiGuildRight:Toggle({
+        Title = "Auto Guild Boss (6h Schedule)",
+        Desc = "Pauses Main Farm or Abyss when Guild Boss is ready / entering pre-spawn window, travels to Guild Island, waits for Officer/Leader summon, fights & resumes interrupted farm",
+        Value = Config.MultiActEnableGuildBoss ~= false,
+        IgnoreConfig = true,
+        Callback = function(val)
+            Config.MultiActEnableGuildBoss = (val == true)
+            RaidEngine.UpdateMultiActivityStatusUI()
+            if ConfigManager and ConfigManager.ScheduleSave then ConfigManager.ScheduleSave(0.15) end
+        end
+    })
+
+    MultiGuildRight:Slider({
+        Title = "Pre-Spawn Teleport (Minutes Before)",
+        Desc = "Teleports to Guild Island X minutes before the 6h Guild Boss reset so you are already waiting for an Officer or Guild Leader",
+        Min = 0,
+        Max = 15,
+        Rounding = 1,
+        Value = tonumber(Config.MultiActGuildPreSpawnMin) or 3.0,
+        IgnoreConfig = true,
+        Callback = function(val)
+            Config.MultiActGuildPreSpawnMin = math.clamp(tonumber(val) or 3.0, 0, 15)
+            RaidEngine.UpdateMultiActivityStatusUI()
+            if ConfigManager and ConfigManager.ScheduleSave then ConfigManager.ScheduleSave(0.2) end
+        end
+    })
+
+    MultiGuildRight:Slider({
+        Title = "Max Wait After Spawn (Minutes, 0 = Forever)",
+        Desc = "If no Officer/Leader summons within this many minutes after the 6h reset, returns to your farm instead of waiting indefinitely",
+        Min = 0,
+        Max = 30,
+        Rounding = 0,
+        Value = tonumber(Config.MultiActGuildWaitTimeoutMin) or 15,
+        IgnoreConfig = true,
+        Callback = function(val)
+            Config.MultiActGuildWaitTimeoutMin = math.clamp(math.floor(tonumber(val) or 15), 0, 30)
+            if ConfigManager and ConfigManager.ScheduleSave then ConfigManager.ScheduleSave(0.2) end
+        end
+    })
+
+    MultiGuildRight:Toggle({
+        Title = "Natural Walking & Grounded Combat (Guild Island)",
+        Desc = "Uses normal grounded pathfinding & walking on Guild Island — stays strictly on the ground during travel & boss fights (no hovering, floating, tweening, or noclip)",
+        Value = Config.MultiActGuildNaturalWalk ~= false,
+        IgnoreConfig = true,
+        Callback = function(val)
+            Config.MultiActGuildNaturalWalk = (val == true)
+            if val and RaidEngine.IsInGuildIsland() then
+                CombatEngine.ClearStanceLock()
+                pcall(NavEngine.RestoreCharacterPhysics)
+            end
+            if ConfigManager and ConfigManager.ScheduleSave then ConfigManager.ScheduleSave(0.15) end
+        end
+    })
+
+    -- Right Column: Priority 2 — Abyss (12h)
+    MultiAbyssRight:Toggle({
+        Title = "Auto Abyss (12h Refresh)",
+        Desc = "Monitors the 12-hour Abyss cycle; pauses Main Farm to run Abyss whenever open and resumes Main Farm once completed (yields to Guild Boss if overlapping)",
+        Value = Config.MultiActEnableAbyss ~= false,
+        IgnoreConfig = true,
+        Callback = function(val)
+            Config.MultiActEnableAbyss = (val == true)
+            RaidEngine.UpdateMultiActivityStatusUI()
+            if ConfigManager and ConfigManager.ScheduleSave then ConfigManager.ScheduleSave(0.15) end
+        end
+    })
+
+    MultiAbyssRight:Slider({
+        Title = "Abyss Completion Floor (0 = Full Run / Stop Floor)",
+        Desc = "Automatically leaves Abyss and marks the 12h cycle done upon reaching this floor (0 = uses Combat -> Abyss Stop Floor, or completes 1 full run)",
+        Min = 0,
+        Max = 100,
+        Rounding = 0,
+        Value = tonumber(Config.MultiActAbyssTargetFloor) or 0,
+        IgnoreConfig = true,
+        Callback = function(val)
+            Config.MultiActAbyssTargetFloor = math.clamp(math.floor(tonumber(val) or 0), 0, 100)
+            RaidEngine.UpdateMultiActivityStatusUI()
+            if ConfigManager and ConfigManager.ScheduleSave then ConfigManager.ScheduleSave(0.2) end
+        end
+    })
+
+    task.defer(function()
+        pcall(RaidEngine.UpdateMultiActivityStatusUI)
+    end)
+end
+
+-- TAB 5: SELLING (SubTabs: Ores & Armor, Runes & Loot, Potions & Shop)
 do
     local SellingTab = Window:Tab({ Title = "Selling", Icon = "coins" })
     local SubSellOres = (typeof(SellingTab.SubTab) == "function") and SellingTab:SubTab("Ores & Armor", "coins") or SellingTab
@@ -39756,6 +40736,10 @@ _G.__TheForge_Cleanup = function()
     RaidEngine.DmgGateRetryCount = 0
     RaidEngine.LastWorldHopAt = 0
     RaidEngine.LastMultiWorldPlan = nil
+    RaidEngine.LastMultiActPlan = nil
+    RaidEngine.MultiActGuildArrivedAt = nil
+    RaidEngine.MultiActGuildPostResetAt = nil
+    RaidEngine.GuildBossDefeatedAt = nil
     RaidEngine.LastActivatedMode = nil
     RaidEngine.BossActivateFails = 0
     if RaidEngine.BossCooldownUntil then
@@ -39789,8 +40773,10 @@ _G.__TheForge_Cleanup = function()
     RaidEngine.DungeonSuppressAttack = false
     RaidEngine.DungeonStatusText = "Idle"
     if SkillEngine then
+        SkillEngine.BurstActive = false
         SkillEngine.CastingSlot = nil
         SkillEngine.CastingUntil = 0
+        SkillEngine.BurstPhaseText = nil
     end
     if MiscEngine then
         MiscEngine.TeleportAlreadyQueued = false
