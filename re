@@ -666,6 +666,7 @@ local Config = {
     MultiActGuildDoneUntil = 0, -- Persisted server ResetsAt Unix timestamp so we never re-enter Guild Island before next 6h reset
     MultiActLastGuildLeaveAt = 0, -- Persisted Unix timestamp of last Guild Island departure (anti-ping-pong circuit breaker)
     MultiActAbyssDoneWeek = -1, -- Persisted Abyss.GetWeek(now) 12h cycle ID once Abyss is completed
+    MultiActAbyssDoneUntil = 0, -- Persisted 12h Abyss reset Unix timestamp (weekEndsAt) so Multi-AFK only runs Abyss ONCE per 12h cycle
     MultiActInterruptedActivity = "", -- Persisted interrupted activity ("Abyss" | "") so Guild Boss cleanly resumes Abyss after kill
     MultiActSavedTicketMode = "", -- Persisted paused ticket-farm mode ("Asura" | "MultiWorld" | "") restored when returning to Tower Of Hell
 
@@ -16128,8 +16129,33 @@ function RaidEngine.GetAbyssSchedule(forceRefresh)
     if targetFloor <= 0 then
         targetFloor = math.floor(tonumber(Config.AbyssStopFloor) or 0)
     end
-    local doneThisWeek = (tonumber(Config.MultiActAbyssDoneWeek) == curWeek)
+    local doneUntil = tonumber(Config.MultiActAbyssDoneUntil) or 0
+    if doneUntil > (now + 5) and doneUntil > weekEndsAt then
+        weekEndsAt = doneUntil
+        secUntilReset = math.max(0, weekEndsAt - now)
+    end
+    local inAbyssNow = (type(RaidEngine.IsInAbyssRun) == "function" and RaidEngine.IsInAbyssRun()) or false
+    local wasInterrupted = (Config.MultiActInterruptedActivity == "Abyss")
+    local forceReplay = (RaidEngine.MultiActAbyssForceReplayWeek == curWeek)
+    -- Track 1-run-per-12h completion accurately:
+    -- 1) Persisted MultiActAbyssDoneWeek == curWeek OR MultiActAbyssDoneUntil > now (exact 12h server reset timestamp)
+    -- 2) Target floor reached (targetFloor > 0 and clearedThisWeek >= targetFloor)
+    -- 3) Outside an active Abyss run: if the server already shows clearedThisWeek > 0 for this 12h curWeek (e.g. completed manually or left via AbyssLeave before RaidEnded), mark this 12h cycle DONE!
+    local alreadyClearedThisCycle = (not inAbyssNow) and (not wasInterrupted) and (not forceReplay)
+        and ((targetFloor > 0 and clearedThisWeek >= targetFloor) or (targetFloor <= 0 and clearedThisWeek > 0))
+    local doneThisWeek = (not forceReplay) and (
+        (tonumber(Config.MultiActAbyssDoneWeek) == curWeek)
+        or (doneUntil > (now + 5))
         or (targetFloor > 0 and clearedThisWeek >= targetFloor)
+        or alreadyClearedThisCycle
+    )
+    if alreadyClearedThisCycle and (tonumber(Config.MultiActAbyssDoneWeek) ~= curWeek or doneUntil < (weekEndsAt - 5)) then
+        Config.MultiActAbyssDoneWeek = curWeek
+        Config.MultiActAbyssDoneUntil = math.max(doneUntil, math.floor(weekEndsAt))
+        if ConfigManager and type(ConfigManager.ScheduleSave) == "function" then
+            ConfigManager.ScheduleSave(0.2)
+        end
+    end
     local isAvailable = (Config.MultiActEnableAbyss ~= false) and entryOn and (not doneThisWeek)
 
     return {
@@ -16143,6 +16169,24 @@ function RaidEngine.GetAbyssSchedule(forceRefresh)
         doneThisWeek = doneThisWeek,
         isAvailable = isAvailable,
     }
+end
+
+function RaidEngine.MarkAbyssCycleComplete(forceRefresh)
+    local ab = RaidEngine.GetAbyssSchedule(forceRefresh == true)
+    if ab then
+        if ab.curWeek then
+            Config.MultiActAbyssDoneWeek = ab.curWeek
+        end
+        if ab.weekEndsAt and ab.weekEndsAt > os.time() then
+            Config.MultiActAbyssDoneUntil = math.max(tonumber(Config.MultiActAbyssDoneUntil) or 0, math.floor(ab.weekEndsAt))
+        end
+    end
+    Config.MultiActInterruptedActivity = ""
+    RaidEngine.MultiActAbyssForceReplayWeek = nil
+    if ConfigManager and type(ConfigManager.Save) == "function" then
+        pcall(ConfigManager.Save)
+    end
+    return ab
 end
 
 -- Evaluates strict Multi-Activity priority: 1. Guild Boss (6h) -> 2. Abyss (12h) -> 3. Main Farm (Tower Of Hell or Dungeons)
@@ -17031,8 +17075,10 @@ function RaidEngine.GetBossWindowInfo(mode)
 end
 
 function RaidEngine.IsInAbyssRun()
-    if workspace:GetAttribute("AbyssRun") == true then return true end
-    if tonumber(workspace:GetAttribute("AbyssFloor")) ~= nil then return true end
+    if workspace:GetAttribute("AbyssRun") == true or tonumber(workspace:GetAttribute("AbyssFloor")) ~= nil then
+        RaidEngine.SeenAbyssRunThisPlace = true
+        return true
+    end
     return false
 end
 
@@ -18193,6 +18239,13 @@ function RaidEngine.InvokeAbyssLeave(fromCardOffer)
     RaidEngine.AsuraState = "IDLE"
     RaidEngine.ClearHealAnchor(true)
     CombatEngine.ActiveStanceCF = nil
+    -- Persist 12h Abyss completion synchronously BEFORE leaving (unless interrupted by Guild Boss or Wave-1 Card Reroll)
+    if Config.MultiActEnabled and not RaidEngine.AbyssCardRerollPending and Config.MultiActInterruptedActivity ~= "Abyss" then
+        pcall(RaidEngine.MarkAbyssCycleComplete, false)
+    end
+    if Config.AutoExecOnTeleport and MiscEngine and type(MiscEngine.QueueOnTeleportNow) == "function" then
+        pcall(MiscEngine.QueueOnTeleportNow, false)
+    end
 
     local leftViaUI = false
     if fromCardOffer or RaidEngine.IsAbyssCardOfferOpen() then
@@ -19564,6 +19617,7 @@ do
                 or (statsNameStr:lower():find("tower", 1, true) ~= nil)
             local isAbyssEnd = (not isTowerEnd) and (
                 RaidEngine.IsInAbyssRun()
+                or (RaidEngine.SeenAbyssRunThisPlace == true)
                 or (RaidEngine.AbyssCardRerollPending == true)
                 or (type(data) == "table" and (data.Abyss == true or data.Mode == "Abyss" or data.Floor ~= nil))
             )
@@ -19578,6 +19632,10 @@ do
             local didVictory = type(data) == "table" and (data.Victory == true or data.Cleared == true or data.Won == true or (data.Failed ~= true and data.Defeat ~= true))
             local curTier = tonumber(workspace:GetAttribute("DungeonTier")) or (type(data) == "table" and tonumber(data.Tier)) or 1
             local isRerollRestart = (RaidEngine.AbyssCardRerollPending == true) and (not isDungeonEnd) and (Config.AutoRaid == true) and (Config.AbyssRerollEnabled == true)
+            -- Immediately persist 12h Abyss completion BEFORE any task.wait(1.0) so fast server teleports can NEVER miss saving MultiActAbyssDoneWeek/DoneUntil!
+            if Config.MultiActEnabled and isAbyssEnd and not isRerollRestart then
+                pcall(RaidEngine.MarkAbyssCycleComplete, false)
+            end
             local endEpoch = (RaidEngine.EndVoteEpoch or 0) + 1
             RaidEngine.EndVoteEpoch = endEpoch
 
@@ -19630,14 +19688,10 @@ do
                 -- Multi-Activity Integration hook: mark Abyss complete for this 12h cycle, or yield Retry immediately when a higher-priority activity is due!
                 if Config.MultiActEnabled and not isRerollRestart then
                     if isAbyssEnd then
-                        local abEnd = RaidEngine.GetAbyssSchedule(true)
-                        if abEnd and abEnd.curWeek then
-                            Config.MultiActAbyssDoneWeek = abEnd.curWeek
-                        end
-                        Config.MultiActInterruptedActivity = ""
-                        if ConfigManager and ConfigManager.Save then pcall(ConfigManager.Save) end
+                        local abEnd = RaidEngine.MarkAbyssCycleComplete(true)
                         wantRetry = false
-                        RaidEngine.Notify("Multi-Activity AFK", "Abyss cycle finished -> Returning to resume next priority!", 3.5)
+                        local resetStr = (abEnd and abEnd.secUntilReset) and RaidEngine.FormatCountdownHMS(abEnd.secUntilReset) or "12h"
+                        RaidEngine.Notify("Multi-Activity AFK", "Abyss 12h cycle done (next in " .. resetStr .. ") -> Returning to resume Main Farm!", 3.5)
                         if Remotes.RaidGoToIsland then
                             goToIslandWithQueue()
                             return
@@ -25327,6 +25381,10 @@ function RaidEngine.SyncMultiActToggles(wantRaid, wantDungeon, raidModeStr)
             pcall(function() RaidEngine.AutoRaidToggle:SetValue(Config.AutoRaid, true) end)
         end
     end
+    if RaidEngine.AutoAbyssToggle and RaidEngine.AutoAbyssToggle.SetValue then
+        local wantAbyssToggle = (Config.AutoRaid == true) and (RaidEngine.NormalizeMode(raidModeStr or Config.RaidMode) == "Abyss")
+        pcall(function() RaidEngine.AutoAbyssToggle:SetValue(wantAbyssToggle, true) end)
+    end
     if type(raidModeStr) == "string" and raidModeStr ~= "" then
         local norm = RaidEngine.NormalizeMode(raidModeStr)
         if RaidEngine.NormalizeMode(Config.RaidMode) ~= norm then
@@ -26451,7 +26509,7 @@ function MiscEngine.GetQueueTeleportFunc()
     return nil
 end
 
-MiscEngine.DefaultLoaderCode = 'loadstring(game:HttpGet("https://raw.githubusercontent.com/juanjesusmcsalad/some-silly-pathfinding/refs/heads/main/re"))()'
+MiscEngine.DefaultLoaderCode = 'https://raw.githubusercontent.com/juanjesusmcsalad/some-silly-pathfinding/refs/heads/main/re"))()'
 
 function MiscEngine.ResolveAutoExecPayload()
     local innerCode = MiscEngine.DefaultLoaderCode
@@ -39766,26 +39824,51 @@ do
                 else
                     RaidEngine.MultiActGuildArrivedAt = nil
                     RaidEngine.MultiActGuildPostResetAt = nil
-                    -- Cleanly pause orchestrated AutoRaid/AutoDungeon/TicketFarm so disabling Multi-Activity leaves everything idle
-                    if Config.MultiActTicketFarmMode and Config.MultiActTicketFarmMode ~= "Disabled" then
-                        if Config.AutoAsuraToTower then
-                            Config.AutoAsuraToTower = false
-                            if RaidEngine.AsuraTowerToggle and RaidEngine.AsuraTowerToggle.SetValue then
-                                pcall(function() RaidEngine.AsuraTowerToggle:SetValue(false, true) end)
-                            end
-                        end
-                        if Config.MultiWorldTicketFarm then
-                            Config.MultiWorldTicketFarm = false
-                            if RaidEngine.MultiWorldToggle and RaidEngine.MultiWorldToggle.SetValue then
-                                pcall(function() RaidEngine.MultiWorldToggle:SetValue(false, true) end)
-                            end
-                        end
+                    RaidEngine.MultiActForceExitDungeon = false
+                    RaidEngine.PendingAbyssLeave = false
+                    Config.MultiActSavedTicketMode = ""
+                    Config.AutoAsuraToTower = false
+                    Config.MultiWorldTicketFarm = false
+                    Config.AutoAsuraTowerSpending = false
+                    if RaidEngine.AsuraTowerToggle and RaidEngine.AsuraTowerToggle.SetValue then
+                        pcall(function() RaidEngine.AsuraTowerToggle:SetValue(false, true) end)
                     end
-                    if RaidEngine.NormalizeMode(Config.RaidMode) == "Guild Boss" and Config.AutoRaid then
-                        RaidEngine.SyncMultiActToggles(false, false, Config.MultiActMainFarm == "Dungeons" and "Eclipse Temple" or "Tower Of Hell")
+                    if RaidEngine.MultiWorldToggle and RaidEngine.MultiWorldToggle.SetValue then
+                        pcall(function() RaidEngine.MultiWorldToggle:SetValue(false, true) end)
+                    end
+                    -- Always turn OFF all orchestrated AutoRaid / AutoAbyss / AutoDungeon toggles & cancel matchmaking immediately!
+                    local resetMode = (RaidEngine.NormalizeMode(Config.RaidMode) == "Guild Boss")
+                        and (Config.MultiActMainFarm == "Dungeons" and "Eclipse Temple" or "Tower Of Hell")
+                        or nil
+                    RaidEngine.SyncMultiActToggles(false, false, resetMode)
+                    pcall(RaidEngine.CancelMatchmakingIfActive)
+                    -- Immediately halt active combat, glides, hover locks, and sky anchors so the character stops cleanly!
+                    State.IsInRaid = false
+                    State.IsBuyingHealthPotions = false
+                    State.IsMovingToRaidPad = false
+                    RaidEngine.AsuraState = "IDLE"
+                    RaidEngine.MineYieldActive = false
+                    RaidEngine.PartyLaunchHoldUntil = 0
+                    RaidEngine.DungeonSuppressAttack = false
+                    RaidEngine.StatusText = "Idle"
+                    RaidEngine.DungeonStatusText = "Idle"
+                    if type(RaidEngine.ClearHealAnchor) == "function" then pcall(RaidEngine.ClearHealAnchor, true) end
+                    if type(RaidEngine.ClearDungeonHoverPad) == "function" then pcall(RaidEngine.ClearDungeonHoverPad) end
+                    CombatEngine.ClearStanceLock()
+                    CombatEngine.LastEngagedMob = nil
+                    CombatEngine.ActiveSkillName = nil
+                    CombatEngine.ResetKillWatchdog()
+                    NavEngine.ActiveGlideId = (NavEngine.ActiveGlideId or 0) + 1
+                    pcall(NavEngine.SurfaceIfUnderground, 120)
+                    pcall(NavEngine.RestoreCharacterPhysics)
+                    if State.HRP and State.HRP.Anchored then State.HRP.Anchored = false end
+                    if State.Humanoid then
+                        State.Humanoid.AutoRotate = true
+                        pcall(function() State.Humanoid:Move(Vector3.zero, false) end)
                     end
                     if ConfigManager and type(ConfigManager.Save) == "function" then pcall(ConfigManager.Save) end
                     RaidEngine.UpdateMultiActivityStatusUI()
+                    Notify("Multi-Activity AFK", "Disabled — stopped all orchestrated activities!", 3.0)
                 end
             end
         })
@@ -39874,11 +39957,14 @@ do
             Config.MultiActGuildDoneUntil = 0
             Config.MultiActLastGuildLeaveAt = 0
             Config.MultiActAbyssDoneWeek = -1
+            Config.MultiActAbyssDoneUntil = 0
             Config.MultiActInterruptedActivity = ""
             RaidEngine.CachedRemoteGuildBoss = nil
             RaidEngine.LastRemoteGuildBossPollAt = 0
             RaidEngine.MultiActGuildArrivedAt = nil
             RaidEngine.MultiActGuildPostResetAt = nil
+            local abReset = RaidEngine.GetAbyssSchedule(true)
+            RaidEngine.MultiActAbyssForceReplayWeek = abReset and abReset.curWeek or nil
             if ConfigManager and ConfigManager.ScheduleSave then ConfigManager.ScheduleSave(0.1) end
             local p = RaidEngine.EvaluateMultiActivityPlan(true)
             RaidEngine.UpdateMultiActivityStatusUI(p)
