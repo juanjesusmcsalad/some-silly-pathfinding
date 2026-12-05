@@ -629,8 +629,11 @@ local Config = {
     MultiActEnableAbyss = true, -- Priority 2: monitors 12-hour Abyss refresh schedule and auto-switches whenever Abyss opens
     MultiActAbyssTargetFloor = 0, -- Floor target to mark this 12h Abyss cycle complete (0 = uses Abyss Stop Floor or 1 full run)
     MultiActGuildDoneDay = -1, -- Persisted GuildIsland.BossDay(now) cycle ID once Guild Boss is defeated & claimed
+    MultiActGuildDoneUntil = 0, -- Persisted server ResetsAt Unix timestamp so we never re-enter Guild Island before next 6h reset
+    MultiActLastGuildLeaveAt = 0, -- Persisted Unix timestamp of last Guild Island departure (anti-ping-pong circuit breaker)
     MultiActAbyssDoneWeek = -1, -- Persisted Abyss.GetWeek(now) 12h cycle ID once Abyss is completed
     MultiActInterruptedActivity = "", -- Persisted interrupted activity ("Abyss" | "") so Guild Boss cleanly resumes Abyss after kill
+    MultiActSavedTicketMode = "", -- Persisted paused ticket-farm mode ("Asura" | "MultiWorld" | "") restored when returning to Tower Of Hell
 
     -- Auto Quests (QuestBoard Daily/Weekly/Monthly + Sensei Moro + NPC Dailies)
     AutoClaimQuestBoard = false, -- Automatically claims completed Daily/Weekly/Monthly QuestBoard quests & milestone chests
@@ -3823,8 +3826,20 @@ function NavEngine.DirectGlideTo(targetCFrame, speed, forceComplete, sharedGlide
                         curPos = liftPos
                     end
                 else
-                    -- Inside Dungeon: tiny gentle 1.0-stud vertical nudge only (strictly anti-TP safe)
-                    curPos = actualPos + Vector3.new(0, 1.0, 0)
+                    -- Inside Dungeon: ceiling-safe 1.0-stud nudge (never climb into Part 1 ceiling!) and abort after 3 stalls so loop can re-route
+                    if targetPos.Y < (actualPos.Y - 1.5) then
+                        curPos = actualPos + Vector3.new(0, -1.0, 0)
+                    else
+                        local ceilBlk = NavEngine.RaycastSolidFloor(actualPos + Vector3.new(0, 1.0, 0), Vector3.new(0, 5.2, 0))
+                        if ceilBlk then
+                            curPos = actualPos + Vector3.new(0, -1.0, 0)
+                        else
+                            curPos = actualPos + Vector3.new(0, 1.0, 0)
+                        end
+                    end
+                    if stallCount >= 3 then
+                        return finishGlide(false)
+                    end
                 end
                 if stallCount >= 2 and not forceComplete then
                     return finishGlide(false)
@@ -15740,41 +15755,115 @@ function RaidEngine.GetGuildBossSchedule(forceRefresh)
 
     local gbs = nil
     local liveState = nil
+    local waitingForChest = false
+    local function hasLiveGuildChest()
+        local function checkRoot(root)
+            if not root then return false end
+            for _, ch in ipairs(root:GetChildren()) do
+                if ch:IsA("Model") or ch:IsA("BasePart") then
+                    local ln = string.lower(ch.Name)
+                    if ln:find("raidchest", 1, true) or ln:find("bosschest", 1, true) then
+                        local pr = ch:FindFirstChildWhichIsA("ProximityPrompt", true)
+                        if not pr or pr.Enabled then
+                            return true
+                        end
+                    end
+                end
+            end
+            return false
+        end
+        return checkRoot(workspace) or checkRoot(workspace:FindFirstChild("Debris"))
+    end
+
     if RaidEngine.IsInGuildIsland() then
+        RaidEngine.MultiActGuildEnteredAt = RaidEngine.MultiActGuildEnteredAt or os.clock()
         gbs = RaidEngine.RefreshGuildBossState(forceRefresh == true)
         if type(gbs) == "table" then
             liveState = gbs.State
             if tonumber(gbs.ResetsAt) and gbs.ResetsAt > now then
                 nextResetAt = tonumber(gbs.ResetsAt)
                 secUntilNext = math.max(0, nextResetAt - now)
+                curDay = math.floor((nextResetAt - 1) / dayLen)
             end
             if gbs.Defeated == true then
-                -- Only mark current 6h cycle done once defeated (if we arrived early during pre-spawn for the NEXT cycle, curDay is still old)
-                if gbs.ChestClaimed == true then
-                    if Config.MultiActGuildDoneDay ~= curDay then
-                        Config.MultiActGuildDoneDay = curDay
-                        if ConfigManager and ConfigManager.ScheduleSave then ConfigManager.ScheduleSave(0.1) end
+                local chestPresent = (gbs.ChestClaimed ~= true) and hasLiveGuildChest()
+                RaidEngine.GuildBossDefeatedAt = RaidEngine.GuildBossDefeatedAt or os.clock()
+                local chestWaitDone = (gbs.ChestClaimed == true)
+                    or (not chestPresent)
+                    or ((os.clock() - RaidEngine.GuildBossDefeatedAt) >= 12.0)
+                if chestWaitDone then
+                    -- Persist synchronously BEFORE any GuildLeave can fire so returning to Main Island NEVER ping-pongs back!
+                    local needSave = (tonumber(Config.MultiActGuildDoneDay) ~= curDay)
+                        or (tonumber(Config.MultiActGuildDoneUntil) or 0) < (nextResetAt - 5)
+                    Config.MultiActGuildDoneDay = curDay
+                    Config.MultiActGuildDoneUntil = math.max(tonumber(Config.MultiActGuildDoneUntil) or 0, math.floor(nextResetAt))
+                    if needSave and ConfigManager and type(ConfigManager.Save) == "function" then
+                        pcall(ConfigManager.Save)
                     end
                 else
-                    RaidEngine.GuildBossDefeatedAt = RaidEngine.GuildBossDefeatedAt or os.clock()
-                    if (os.clock() - RaidEngine.GuildBossDefeatedAt) >= 12.0 and Config.MultiActGuildDoneDay ~= curDay then
-                        Config.MultiActGuildDoneDay = curDay
-                        if ConfigManager and ConfigManager.ScheduleSave then ConfigManager.ScheduleSave(0.1) end
-                    end
+                    waitingForChest = true
                 end
             else
                 RaidEngine.GuildBossDefeatedAt = nil
             end
         end
     else
+        RaidEngine.MultiActGuildEnteredAt = nil
         RaidEngine.GuildBossDefeatedAt = nil
+        -- Also poll GetBossState from Main Island (throttled) in case server exposes Defeated/ResetsAt remotely
+        if inGuild and Remotes.GuildGetBossState then
+            local cNow = os.clock()
+            if forceRefresh or (cNow - (RaidEngine.LastRemoteGuildBossPollAt or 0)) >= 25.0 then
+                RaidEngine.LastRemoteGuildBossPollAt = cNow
+                local okB, resB = pcall(function() return Remotes.GuildGetBossState:InvokeServer() end)
+                if okB and type(resB) == "table" then
+                    RaidEngine.CachedRemoteGuildBoss = resB
+                end
+            end
+            local rb = RaidEngine.CachedRemoteGuildBoss
+            if type(rb) == "table" then
+                gbs = rb
+                liveState = rb.State
+                if tonumber(rb.ResetsAt) and rb.ResetsAt > now then
+                    nextResetAt = tonumber(rb.ResetsAt)
+                    secUntilNext = math.max(0, nextResetAt - now)
+                    curDay = math.floor((nextResetAt - 1) / dayLen)
+                end
+                if rb.Defeated == true then
+                    local needSave = (tonumber(Config.MultiActGuildDoneDay) ~= curDay)
+                        or (tonumber(Config.MultiActGuildDoneUntil) or 0) < (nextResetAt - 5)
+                    Config.MultiActGuildDoneDay = curDay
+                    Config.MultiActGuildDoneUntil = math.max(tonumber(Config.MultiActGuildDoneUntil) or 0, math.floor(nextResetAt))
+                    if needSave and ConfigManager and type(ConfigManager.Save) == "function" then
+                        pcall(ConfigManager.Save)
+                    end
+                end
+            end
+        end
     end
 
-    local doneThisDay = (tonumber(Config.MultiActGuildDoneDay) == curDay)
+    local doneUntil = tonumber(Config.MultiActGuildDoneUntil) or 0
+    if doneUntil > (now + 5) and doneUntil > nextResetAt then
+        nextResetAt = doneUntil
+        secUntilNext = math.max(0, nextResetAt - now)
+    end
+    local secSinceReset = math.max(0, now - (curDay * dayLen))
+    local postResetWindowSec = math.clamp(tonumber(Config.MultiActGuildWaitTimeoutMin) or 15, 2, 30) * 60
+    local doneThisDay = (tonumber(Config.MultiActGuildDoneDay) == curDay) or (doneUntil > (now + 5))
     local isFightingOrCountdown = (liveState == "Fighting" or liveState == "Countdown")
     local isPreSpawn = (preSpawnSec > 0) and (secUntilNext <= preSpawnSec) and (tonumber(Config.MultiActGuildDoneDay) ~= (curDay + 1))
-    local isAvailableNow = (not doneThisDay) and (not (type(gbs) == "table" and gbs.Defeated == true))
-    local shouldPrioritize = (Config.MultiActEnableGuildBoss ~= false) and inGuild and (isFightingOrCountdown or isAvailableNow or isPreSpawn)
+    local onGuildNow = RaidEngine.IsInGuildIsland()
+    local recentLeaveCooldown = (not onGuildNow)
+        and (not isPreSpawn)
+        and (now - (tonumber(Config.MultiActLastGuildLeaveAt) or 0)) < 60
+    local bossDefeatedKnown = (type(gbs) == "table" and gbs.Defeated == true)
+    -- Off Guild Island, GetBossState() is unavailable (nil): ONLY auto-teleport during the scheduled Pre-Spawn window
+    -- or the active Post-Reset window (first MultiActGuildWaitTimeoutMin mins after a 6h reset) — NEVER mid-cycle hours after the boss was already killed!
+    -- On Guild Island itself, if gbs.Defeated == false (live confirmed alive), stay and wait/fight.
+    local inScheduledSpawnWindow = onGuildNow or (secSinceReset <= postResetWindowSec)
+    local isAvailableNow = (not doneThisDay) and (not recentLeaveCooldown) and (not bossDefeatedKnown) and inScheduledSpawnWindow
+    local awaitingInitialState = onGuildNow and (gbs == nil) and ((os.clock() - (RaidEngine.MultiActGuildEnteredAt or os.clock())) < 10.0)
+    local shouldPrioritize = (Config.MultiActEnableGuildBoss ~= false) and inGuild and (isFightingOrCountdown or waitingForChest or awaitingInitialState or isAvailableNow or isPreSpawn)
 
     return {
         enabled = Config.MultiActEnableGuildBoss ~= false,
@@ -15783,7 +15872,9 @@ function RaidEngine.GetGuildBossSchedule(forceRefresh)
         dayLen = dayLen,
         nextResetAt = nextResetAt,
         secUntilNext = secUntilNext,
+        secSinceReset = secSinceReset,
         preSpawnSec = preSpawnSec,
+        secUntilTeleport = math.max(0, secUntilNext - preSpawnSec),
         doneThisDay = doneThisDay,
         isPreSpawn = isPreSpawn,
         isAvailableNow = isAvailableNow,
@@ -15929,11 +16020,16 @@ end
 function RaidEngine.UpdateMultiActivityStatusUI(plan)
     if not RaidEngine.MultiActStatusLabel then return end
     pcall(function()
+        local function fmtGuildSummary(gb)
+            if not gb or not gb.inGuild then return "Not in Guild" end
+            if gb.isFightingOrCountdown then return tostring(gb.liveState) end
+            if gb.isPreSpawn then return "Pre-Spawn (" .. RaidEngine.FormatCountdownHMS(gb.secUntilNext) .. ")" end
+            if gb.isAvailableNow then return "Spawn Window Active" end
+            return "TP in " .. RaidEngine.FormatCountdownHMS(gb.secUntilTeleport or gb.secUntilNext)
+        end
         if not Config.MultiActEnabled then
             local p = plan or RaidEngine.EvaluateMultiActivityPlan(false)
-            local gbStr = (p.gb and p.gb.inGuild)
-                and (p.gb.isAvailableNow and "READY" or ("Next: " .. RaidEngine.FormatCountdownHMS(p.gb.secUntilNext)))
-                or "No Guild"
+            local gbStr = fmtGuildSummary(p.gb)
             local abStr = p.ab and (p.ab.isAvailable and "OPEN" or ("Reset: " .. RaidEngine.FormatCountdownHMS(p.ab.secUntilReset))) or "?"
             RaidEngine.MultiActStatusLabel:SetTitle("Multi-Activity AFK: Disabled")
             RaidEngine.MultiActStatusLabel:SetDesc(string.format("Main: %s | Guild Boss (6h): %s | Abyss (12h): %s",
@@ -15941,12 +16037,7 @@ function RaidEngine.UpdateMultiActivityStatusUI(plan)
             return
         end
         local p = plan or RaidEngine.LastMultiActPlan or RaidEngine.EvaluateMultiActivityPlan(false)
-        local gbStr = (p.gb and p.gb.inGuild)
-            and ((p.gb.isFightingOrCountdown and tostring(p.gb.liveState))
-                or (p.gb.isPreSpawn and ("Pre-Spawn " .. RaidEngine.FormatCountdownHMS(p.gb.secUntilNext)))
-                or (p.gb.isAvailableNow and "READY")
-                or ("Done -> " .. RaidEngine.FormatCountdownHMS(p.gb.secUntilNext)))
-            or "Not in Guild"
+        local gbStr = fmtGuildSummary(p.gb)
         local abStr = p.ab and ((p.ab.isAvailable and ("OPEN (Fl." .. tostring(p.ab.clearedThisWeek) .. ")"))
             or ("Done -> " .. RaidEngine.FormatCountdownHMS(p.ab.secUntilReset))) or "?"
         RaidEngine.MultiActStatusLabel:SetTitle(string.format("[P%d] Active: %s", p.priority or 3, tostring(p.label or "Idle")))
@@ -16803,6 +16894,12 @@ end
 
 function RaidEngine.ShouldStopAbyss(floorNum, isClearedCardOffer)
     if not ScriptRunning or not Config.AutoRaid then return false end
+    if not RaidEngine.IsInAbyssRun() then return false end
+    if RaidEngine.PendingAbyssLeave then return true end
+    -- If Multi-Activity AFK needs to switch out of Abyss (e.g., Guild Boss Priority 1 triggered), leave on the very next CardOffer!
+    if Config.MultiActEnabled and RaidEngine.LastMultiActPlan and RaidEngine.LastMultiActPlan.action ~= "ABYSS" then
+        return true
+    end
     local stopFloor = math.floor(tonumber(Config.AbyssStopFloor) or 0)
     if Config.MultiActEnabled then
         local maTarget = math.floor(tonumber(Config.MultiActAbyssTargetFloor) or 0)
@@ -16810,8 +16907,7 @@ function RaidEngine.ShouldStopAbyss(floorNum, isClearedCardOffer)
             stopFloor = maTarget
         end
     end
-    if stopFloor <= 0 or not RaidEngine.IsInAbyssRun() then return false end
-    if RaidEngine.PendingAbyssLeave then return true end
+    if stopFloor <= 0 then return false end
     local f = tonumber(floorNum) or RaidEngine.GetCurrentAbyssFloor() or 0
     if isClearedCardOffer then
         -- CardOffer fires after clearing `f`, right before entering `f + 1` (e.g. clearing Floor 5 -> next is Floor 6)
@@ -18313,6 +18409,24 @@ function RaidEngine.CreateAndStartParty(mode, tier, activateNow, isAuto)
     -- Guild Boss (Fallen Guardian / Rotating Guild Golem Boss on Guild Island)
     if mode == "Guild Boss" then
         if not RaidEngine.IsInGuildIsland() then
+            -- ALWAYS check 6h Guild Boss completion / cooldown (works both in Multi-Activity AND standalone AutoRaid = "Guild Boss" so GuildBossAutoLeaveAfterKill NEVER ping-pongs!)
+            local schedChk = RaidEngine.GetGuildBossSchedule(false)
+            if schedChk then
+                if schedChk.doneThisDay and not schedChk.isPreSpawn then
+                    return false, string.format("Guild Boss Defeated (Next in %s)", RaidEngine.FormatCountdownHMS(schedChk.secUntilNext))
+                end
+                if Config.MultiActEnabled and not schedChk.shouldPrioritize then
+                    return false, string.format("Guild Boss Waiting (TP in %s)", RaidEngine.FormatCountdownHMS(schedChk.secUntilTeleport or schedChk.secUntilNext))
+                end
+                local srvNowChk = os.time()
+                pcall(function()
+                    local st = workspace:GetServerTimeNow()
+                    if type(st) == "number" and st > 1700000000 then srvNowChk = st end
+                end)
+                if (not schedChk.isPreSpawn) and (srvNowChk - (tonumber(Config.MultiActLastGuildLeaveAt) or 0)) < 60 then
+                    return false, "Guild Island Cooldown (Recently Left)"
+                end
+            end
             -- Restock Health & Damage Potions on Main Island BEFORE traveling to Guild Island
             local gateState, gateMsg = runPreRunHealthPotGate()
             if gateState == "wait" or gateState == "stop" then
@@ -18325,6 +18439,9 @@ function RaidEngine.CreateAndStartParty(mode, tier, activateNow, isAuto)
                 return false, string.format("Guild Travel CD (%ds)", math.ceil(16.0 - (now - (RaidEngine.LastGuildTravelAt or 0))))
             end
             RaidEngine.LastGuildTravelAt = now
+            if ConfigManager and type(ConfigManager.Save) == "function" then
+                pcall(ConfigManager.Save)
+            end
             if Config.AutoExecOnTeleport and MiscEngine and type(MiscEngine.QueueOnTeleportNow) == "function" then
                 pcall(MiscEngine.QueueOnTeleportNow, false)
             end
@@ -18346,16 +18463,19 @@ function RaidEngine.CreateAndStartParty(mode, tier, activateNow, isAuto)
             local rem = math.max(0, math.ceil((tonumber(gbs.CountdownEndsAt) or srvNow) - srvNow))
             return true, string.format("Guild Boss Awakening (%ds)...", rem)
         elseif gbs.Defeated then
+            local schedNow = RaidEngine.GetGuildBossSchedule(false)
+            if schedNow then
+                -- Always stamp & persist defeated cycle even in standalone mode so GuildBossAutoLeaveAfterKill never ping-pongs back!
+                Config.MultiActGuildDoneDay = schedNow.curDay
+                Config.MultiActGuildDoneUntil = math.max(tonumber(Config.MultiActGuildDoneUntil) or 0, math.floor(schedNow.nextResetAt or srvNow))
+            end
             if (Config.GuildBossAutoLeaveAfterKill or Config.MultiActEnabled) and gbs.ChestClaimed and Remotes.GuildLeave then
-                local schedNow = RaidEngine.GetGuildBossSchedule(false)
                 if Config.MultiActEnabled and schedNow and schedNow.isPreSpawn then
                     -- Arrived early during pre-spawn window for the NEXT 6h cycle: stay on Guild Island & wait for reset!
                     return false, string.format("Pre-Spawn Wait: Next Boss in %s...", RaidEngine.FormatCountdownHMS(schedNow.secUntilNext))
                 end
-                if Config.MultiActEnabled and schedNow then
-                    Config.MultiActGuildDoneDay = schedNow.curDay
-                    if ConfigManager and ConfigManager.Save then pcall(ConfigManager.Save) end
-                end
+                Config.MultiActLastGuildLeaveAt = math.floor(srvNow)
+                if ConfigManager and type(ConfigManager.Save) == "function" then pcall(ConfigManager.Save) end
                 if Config.AutoExecOnTeleport and MiscEngine and type(MiscEngine.QueueOnTeleportNow) == "function" then
                     pcall(MiscEngine.QueueOnTeleportNow, false)
                 end
@@ -18396,6 +18516,13 @@ function RaidEngine.CreateAndStartParty(mode, tier, activateNow, isAuto)
     end
 
     if isDungeonMode then
+        -- If currently inside Abyss Lobby, exit back to Main Island FIRST so Matchmaking & island prep never stall inside Abyss Lobby!
+        if RaidEngine.IsInAbyssLobby() then
+            if type(RaidEngine.ExitAbyssLobbyToIsland) == "function" then
+                RaidEngine.ExitAbyssLobbyToIsland(isAuto)
+            end
+            return false, "Leaving Abyss Lobby before Dungeon..."
+        end
         -- Stage 0: Wait for Replica PlayerData (Inventory) to sync after leaving a Dungeon before running Stage 1 & re-queueing Matchmaking!
         ResolvePlayerData()
         local pdDung = State.PlayerData and State.PlayerData.Data
@@ -19293,6 +19420,9 @@ do
             RaidEngine.DungeonMineAnchor = nil
             RaidEngine.LastSafeDungeonFloorPos = nil
             if RaidEngine.DungeonAboveFail then table.clear(RaidEngine.DungeonAboveFail) end
+            if RaidEngine.DungeonAboveFailCount then table.clear(RaidEngine.DungeonAboveFailCount) end
+            if RaidEngine.DungeonGroundFailCount then table.clear(RaidEngine.DungeonGroundFailCount) end
+            if RaidEngine.DungeonPromptSkipUntil then table.clear(RaidEngine.DungeonPromptSkipUntil) end
             if RaidEngine.DungeonRockSkip then table.clear(RaidEngine.DungeonRockSkip) end
             if RaidEngine.LastDungeonPromptAt then table.clear(RaidEngine.LastDungeonPromptAt) end
             if RaidEngine.LionBlockedEdges then table.clear(RaidEngine.LionBlockedEdges) end
@@ -19734,9 +19864,18 @@ end
 function RaidEngine.GroundDungeonPoint(pos, fallbackY)
     if typeof(pos) ~= "Vector3" then return nil end
     local standOff = (NavEngine and NavEngine.GetCharacterStandOffset and NavEngine.GetCharacterStandOffset()) or 3.4
-    local hit = NavEngine.RaycastSolidFloor(Vector3.new(pos.X, pos.Y + 6.0, pos.Z), Vector3.new(0, -140, 0))
+    -- Never probe +45 studs upward inside roofed Eclipse Temple rooms (would hit the ceiling roof from above and trap the player on the ceiling!)
+    local probeY = pos.Y + 6.0
+    local hit = NavEngine.RaycastSolidFloor(Vector3.new(pos.X, probeY, pos.Z), Vector3.new(0, -140, 0))
     if not hit then
-        hit = NavEngine.RaycastSolidFloor(Vector3.new(pos.X, pos.Y + 45.0, pos.Z), Vector3.new(0, -180, 0))
+        hit = NavEngine.RaycastSolidFloor(Vector3.new(pos.X, pos.Y + 12.0, pos.Z), Vector3.new(0, -150, 0))
+    end
+    -- If the first hit landed on a ceiling/archway above pos.Y + 4.0, re-probe downward starting below that slab
+    if hit and hit.Position and hit.Position.Y > (pos.Y + 4.0) then
+        local lowerHit = NavEngine.RaycastSolidFloor(Vector3.new(pos.X, pos.Y + 1.5, pos.Z), Vector3.new(0, -140, 0))
+        if lowerHit and lowerHit.Position then
+            hit = lowerHit
+        end
     end
     if hit and hit.Position then
         return Vector3.new(pos.X, hit.Position.Y + standOff + 0.25, pos.Z)
@@ -19747,10 +19886,20 @@ end
 
 -- Invisible client-side hover platform (CanQuery=false, CanTouch=false) so pushing Lions & holding Pillars/Statues
 -- in the air keeps HumanoidState == Running (real Humanoid:Move push contact, zero Freefall anti-fly reset, and ignores raycasts!)
+-- Clamps strictly below any solid ceiling/archway above (x, floorY, z) so high DungeonHoverHeight (e.g. 14.5) NEVER wedges into Part 1 ceiling!
 function RaidEngine.EnsureDungeonHoverPad(x, floorY, z, hoverH)
     local standOff = (NavEngine and NavEngine.GetCharacterStandOffset and NavEngine.GetCharacterStandOffset()) or 3.4
-    local h = math.clamp(tonumber(hoverH) or tonumber(Config.DungeonHoverHeight) or 9.5, 6.5, 14.5)
+    local h = math.clamp(tonumber(hoverH) or tonumber(Config.DungeonHoverHeight) or 9.5, 5.0, 14.5)
     local hoverY = floorY + h
+    -- Ceiling clearance check from floorY + 2.5 straight up so archways / Part 1 roof never trap HRP
+    local ceilHit = NavEngine and NavEngine.RaycastSolidFloor
+        and NavEngine.RaycastSolidFloor(Vector3.new(x, floorY + 2.5, z), Vector3.new(0, 26.0, 0))
+    if ceilHit and ceilHit.Position then
+        local maxSafeY = ceilHit.Position.Y - 4.8
+        if maxSafeY < hoverY then
+            hoverY = math.max(floorY + standOff + 0.6, maxSafeY)
+        end
+    end
     local pad = RaidEngine.DungeonHoverPart
     if not pad or not pad.Parent then
         pad = Instance.new("Part")
@@ -19777,23 +19926,58 @@ function RaidEngine.ClearDungeonHoverPad()
     end
 end
 
--- Room-safe mid-air HP regen spot for Eclipse Temple (above all mob/boss melee, clamped under cave/room ceilings!)
+-- Room-safe mid-air HP regen / potion drink spot for Eclipse Temple:
+-- Anchors relative to true room floor (never stacks +12 above hover pad or 27-stud Lion Statues!) and clamps strictly below room ceiling!
 function RaidEngine.GetDungeonSafeRegenSpot()
     if not State.HRP then return nil end
     local curP = State.HRP.Position
+    local standOff = (NavEngine and NavEngine.GetCharacterStandOffset and NavEngine.GetCharacterStandOffset()) or 3.4
     local ex = { State.Character or LocalPlayer.Character, workspace:FindFirstChild("Living"), workspace:FindFirstChild("Debris") }
     if RaidEngine.DungeonHoverPart then table.insert(ex, RaidEngine.DungeonHoverPart) end
     local rp = RaycastParams.new()
     rp.FilterType = Enum.RaycastFilterType.Exclude
     rp.FilterDescendantsInstances = ex
-    local floorHit = workspace:Raycast(curP + Vector3.new(0, 3.0, 0), Vector3.new(0, -160, 0), rp)
-    local baseFloorY = (floorHit and floorHit.Position and floorHit.Position.Y) or (curP.Y - 3.4)
-    local targetY = math.max(curP.Y + 12.0, baseFloorY + 22.0)
-    local ceilHit = workspace:Raycast(curP + Vector3.new(0, 2.0, 0), Vector3.new(0, 48.0, 0), rp)
-    if ceilHit and ceilHit.Position then
-        targetY = math.min(targetY, ceilHit.Position.Y - 4.5)
+
+    -- Estimate true room floor from LionTile / DungeonTarget / LastSafeDungeonFloorPos so standing near a 27-stud Lion Statue or Pillar never inflates baseFloorY!
+    local refFloorY = nil
+    local lvl = RaidEngine.GetDungeonLevelFolder and RaidEngine.GetDungeonLevelFolder()
+    local dp = lvl and lvl:FindFirstChild("DungeonPuzzle", true)
+    if dp then
+        for _, ch in ipairs(dp:GetChildren()) do
+            if ch:IsA("BasePart") and ch.Name == "LionTile" then
+                if Vector3.new(ch.Position.X - curP.X, 0, ch.Position.Z - curP.Z).Magnitude <= 140 then
+                    refFloorY = ch.Position.Y
+                end
+                break
+            end
+        end
     end
-    targetY = math.max(targetY, baseFloorY + 12.0)
+    if not refFloorY and RaidEngine.LastSafeDungeonFloorPos then
+        if Vector3.new(RaidEngine.LastSafeDungeonFloorPos.X - curP.X, 0, RaidEngine.LastSafeDungeonFloorPos.Z - curP.Z).Magnitude <= 160 then
+            refFloorY = RaidEngine.LastSafeDungeonFloorPos.Y - 3.8
+        end
+    end
+    local dTgt = workspace:GetAttribute("DungeonTarget")
+    if not refFloorY and typeof(dTgt) == "Vector3" and Vector3.new(dTgt.X - curP.X, 0, dTgt.Z - curP.Z).Magnitude <= 180 then
+        refFloorY = dTgt.Y - 2.0
+    end
+
+    local probeStartY = refFloorY and math.min(curP.Y + 2.0, refFloorY + 14.0) or (curP.Y + 2.0)
+    local floorHit = workspace:Raycast(Vector3.new(curP.X, probeStartY, curP.Z), Vector3.new(0, -140, 0), rp)
+    local baseFloorY = (floorHit and floorHit.Position and floorHit.Position.Y) or refFloorY or (curP.Y - standOff)
+    if refFloorY and baseFloorY > (refFloorY + 6.0) then
+        -- Floor ray hit a Lion Statue / Pillar top instead of the room floor: clamp back to true room floor!
+        baseFloorY = refFloorY
+    end
+
+    -- Target safe hover above mobs without stacking infinitely upward on repeated triggers
+    local targetY = baseFloorY + 17.5
+    -- Cast UP from true floor + 3.0 (NOT from curP.Y which may already be pressed against a ceiling!)
+    local ceilHit = workspace:Raycast(Vector3.new(curP.X, baseFloorY + 3.0, curP.Z), Vector3.new(0, 52.0, 0), rp)
+    if ceilHit and ceilHit.Position and ceilHit.Position.Y > (baseFloorY + 9.0) then
+        targetY = math.min(targetY, ceilHit.Position.Y - 5.2)
+    end
+    targetY = math.max(targetY, baseFloorY + 9.5)
     return CFrame.new(curP.X, targetY, curP.Z)
 end
 
@@ -19880,8 +20064,9 @@ function RaidEngine.GetClearOutsidePromptPos(prompt, attPos, pPos, targetY, maxA
             end
         end
 
-        local r1 = math.clamp(math.max(surfR + 3.2, 6.2), 5.5, maxHoriz)
-        local r2 = math.clamp(r1 + 2.5, 5.5, maxHoriz)
+        local minR = math.min(5.5, maxHoriz)
+        local r1 = math.clamp(math.max(surfR + 3.2, 6.2), minR, maxHoriz)
+        local r2 = math.clamp(r1 + 2.5, minR, maxHoriz)
         for _, rad in ipairs({ r1, r2, maxHoriz }) do
             local cand = center + dir * rad
             if (cand - attPos).Magnitude <= maxAct3D then
@@ -19893,7 +20078,8 @@ function RaidEngine.GetClearOutsidePromptPos(prompt, attPos, pPos, targetY, maxA
         end
     end
 
-    return bestFallback or (center + dir0 * math.clamp(math.max(objHalfR + 3.2, 7.5), 6.0, maxHoriz))
+    local minFbR = math.min(6.0, maxHoriz)
+    return bestFallback or (center + dir0 * math.clamp(math.max(objHalfR + 3.2, 7.5), minFbR, maxHoriz))
 end
 
 -- Grounded Dungeon movement helper: walks natively when close on the same floor, glides cleanly over gaps/long distances,
@@ -20363,8 +20549,9 @@ function RaidEngine.StepLionStatuePuzzle(targetPos)
             if cur3D > maxAct3D or math.abs(myPos.Y - hoverY) > 2.6 then
                 local dirFromLion = Vector3.new(myPos.X - turnPos.X, 0, myPos.Z - turnPos.Z)
                 dirFromLion = (dirFromLion.Magnitude > 0.1) and dirFromLion.Unit or Vector3.new(1, 0, 0)
-                local standAir = Vector3.new(turnPos.X, hoverY, turnPos.Z) + dirFromLion * 10.6
-                RaidEngine.EnsureDungeonHoverPad(standAir.X, hallFloorY, standAir.Z, lionHoverH)
+                local rawStandAir = Vector3.new(turnPos.X, hoverY, turnPos.Z) + dirFromLion * 10.6
+                local standHoverY = RaidEngine.EnsureDungeonHoverPad(rawStandAir.X, hallFloorY, rawStandAir.Z, lionHoverH)
+                local standAir = Vector3.new(rawStandAir.X, standHoverY, rawStandAir.Z)
                 RaidEngine.MoveOnDungeonFloor(standAir, 1.0, turnPos, true)
                 myPos = State.HRP and State.HRP.Position or myPos
                 RaidEngine.EnsureDungeonHoverPad(myPos.X, hallFloorY, myPos.Z, lionHoverH)
@@ -21192,11 +21379,19 @@ function RaidEngine.StepLionStatuePuzzle(targetPos)
             end
 
             local useAirPush = (Config.DungeonPressFromAbove == true)
-            local standY = useAirPush and (floorY + lionHoverH) or (floorY + standOff + 0.25)
+            local pushSideX = bestLion.pos.X - pushDir.X * 11.4
+            local pushSideZ = bestLion.pos.Z - pushDir.Z * 11.4
+            local standY = floorY + standOff + 0.25
+            if useAirPush then
+                -- Use the ceiling-clamped hover height directly above the push face so Part 1 ceiling NEVER jams HRP!
+                standY = RaidEngine.EnsureDungeonHoverPad(pushSideX, floorY, pushSideZ, lionHoverH)
+            else
+                RaidEngine.ClearDungeonHoverPad()
+            end
             local lionFloor = Vector3.new(bestLion.pos.X, standY, bestLion.pos.Z)
             -- Lion half-size is ~10 studs (StatueSize 20x27x20); ReachPad = 5, ReachHeight = 15!
-            -- Standing at 11.4 studs horizontally at floorY + 9.5 presses directly into the Lion's upper body above ground mobs!
-            local pushSidePos = lionFloor - pushDir * 11.4
+            -- Standing at 11.4 studs horizontally at clamped standY presses directly into the Lion's upper body above ground mobs!
+            local pushSidePos = Vector3.new(pushSideX, standY, pushSideZ)
 
             local remDist = Vector3.new(bestTile.pos.X - bestLion.pos.X, 0, bestTile.pos.Z - bestLion.pos.Z).Magnitude
             if chosen.evictingOverlap then
@@ -21211,12 +21406,6 @@ function RaidEngine.StepLionStatuePuzzle(targetPos)
             State.Humanoid.PlatformStand = false
             State.Humanoid.AutoRotate = true
 
-            if useAirPush then
-                RaidEngine.EnsureDungeonHoverPad(pushSidePos.X, floorY, pushSidePos.Z, lionHoverH)
-            else
-                RaidEngine.ClearDungeonHoverPad()
-            end
-
             local distToSide = Vector3.new(pushSidePos.X - myPos.X, 0, pushSidePos.Z - myPos.Z).Magnitude
             local yOff = math.abs(myPos.Y - standY)
             if distToSide > 2.4 or (useAirPush and yOff > 2.6) then
@@ -21225,14 +21414,15 @@ function RaidEngine.StepLionStatuePuzzle(targetPos)
                 if toMe.Magnitude < 26.0 and toMe:Dot(pushDir) > -3.0 then
                     local perp = Vector3.new(-pushDir.Z, 0, pushDir.X)
                     local sideSign = (toMe:Dot(perp) >= 0) and 1 or -1
-                    local flankPos = lionFloor + perp * (sideSign * 15.5) - pushDir * 6.0
-                    if useAirPush then
-                        RaidEngine.EnsureDungeonHoverPad(flankPos.X, floorY, flankPos.Z, lionHoverH)
-                    end
+                    local rawFlank = lionFloor + perp * (sideSign * 15.5) - pushDir * 6.0
+                    local flankY = useAirPush and RaidEngine.EnsureDungeonHoverPad(rawFlank.X, floorY, rawFlank.Z, lionHoverH) or standY
+                    local flankPos = Vector3.new(rawFlank.X, flankY, rawFlank.Z)
                     RaidEngine.MoveOnDungeonFloor(flankPos, 3.0, pushSidePos, true)
                 end
                 if useAirPush then
-                    RaidEngine.EnsureDungeonHoverPad(pushSidePos.X, floorY, pushSidePos.Z, lionHoverH)
+                    standY = RaidEngine.EnsureDungeonHoverPad(pushSidePos.X, floorY, pushSidePos.Z, lionHoverH)
+                    pushSidePos = Vector3.new(pushSidePos.X, standY, pushSidePos.Z)
+                    lionFloor = Vector3.new(bestLion.pos.X, standY, bestLion.pos.Z)
                 end
                 RaidEngine.MoveOnDungeonFloor(pushSidePos, 1.8, lionFloor, true)
                 if useAirPush and State.HRP then
@@ -21242,13 +21432,13 @@ function RaidEngine.StepLionStatuePuzzle(targetPos)
             end
 
             -- Positioned squarely at the push face: press continuously into the lion using pure Humanoid:Move(pushDir, false)
-            -- When Air Hover is ON, the invisible air-pad tracks directly under our feet at floorY + lionHoverH (Running state, inside ReachHeight=15!)
+            -- When Air Hover is ON, the invisible air-pad tracks directly under our feet at clamped standY (Running state, inside ReachHeight=15!)
             NavEngine.RestoreCharacterPhysics()
             if State.HRP.Anchored then State.HRP.Anchored = false end
             State.Humanoid.PlatformStand = false
             State.Humanoid.AutoRotate = true
             if useAirPush and State.HRP then
-                RaidEngine.EnsureDungeonHoverPad(State.HRP.Position.X, floorY, State.HRP.Position.Z, lionHoverH)
+                standY = RaidEngine.EnsureDungeonHoverPad(State.HRP.Position.X, floorY, State.HRP.Position.Z, lionHoverH)
                 if State.HRP.Position.Y < (standY - 1.5) then
                     State.HRP.CFrame = CFrame.new(State.HRP.Position.X, standY, State.HRP.Position.Z)
                     State.HRP.AssemblyLinearVelocity = Vector3.zero
@@ -22142,11 +22332,17 @@ end
 
 -- Helper: mine matching Eclipse Rock & Moon Stone nodes in workspace.Rocks["Eclipse Temple"] (1 clean pass) before stepping into Goal_Arena
 function RaidEngine.IsDungeonMineOnlyMode()
+    if RaidEngine.MultiActForceExitDungeon then
+        return false
+    end
     return Config.DungeonRunMode == "Mine Only (Stay in Cave)"
         or Config.DungeonRunMode == "Stop & Farm Rocks (Mine Only)"
 end
 
 function RaidEngine.IsDungeonMineModeEnabled()
+    if RaidEngine.MultiActForceExitDungeon then
+        return false
+    end
     return Config.DungeonRunMode == "Mine & Complete Dungeon"
         or Config.DungeonRunMode == "Mine Before Boss, Then Clear"
         or RaidEngine.IsDungeonMineOnlyMode()
@@ -23444,9 +23640,11 @@ function RaidEngine.StepDungeonRun()
 
     local myPos = State.HRP.Position
 
-    -- 2. Instant Knocked-Off-Floor & Anti-Void Recovery (puts you right back on last safe floor immediately!)
+    -- 2. Instant Knocked-Off-Floor, Anti-Void & Part 1 Ceiling-Stuck Recovery!
     local floorBelow = NavEngine.RaycastSolidFloor(myPos + Vector3.new(0, 2.0, 0), Vector3.new(0, -16.0, 0))
-    if floorBelow and myPos.Y >= (voidY + 6.0) then
+    local ceilingInflated = (typeof(targetPos) == "Vector3" and floorBelow and floorBelow.Position.Y > (targetPos.Y + 15.0))
+    local hoverPadActive = (RaidEngine.DungeonHoverPart ~= nil and RaidEngine.DungeonHoverPart.Parent ~= nil)
+    if floorBelow and myPos.Y >= (voidY + 6.0) and not ceilingInflated and not hoverPadActive then
         RaidEngine.LastSafeDungeonFloorPos = Vector3.new(myPos.X, floorBelow.Position.Y + 3.8, myPos.Z)
     end
     local velY = State.HRP.AssemblyLinearVelocity and State.HRP.AssemblyLinearVelocity.Y or 0
@@ -23465,6 +23663,43 @@ function RaidEngine.StepDungeonRun()
         State.HRP.CFrame = CFrame.new(safeDest)
         State.HRP.AssemblyLinearVelocity = Vector3.zero
         return 0.08
+    end
+
+    -- 2b. Ceiling-Stuck Recovery (Part 1 Hall / Entry Archway): if player got pushed onto/into a ceiling slab (> 20 studs above real room floor)
+    -- while NOT actively sky-healing or drinking potions, cleanly drop back onto the real room floor!
+    if not RaidEngine.RecoveringHP and not State.InAirPotionDrink and not State.UsingPotionCycle and stepType ~= "Escape" then
+        local refRoomFloorY = nil
+        if stepType == "StatuePuzzle" or stepNum <= 2 then
+            local lvlC = RaidEngine.GetDungeonLevelFolder()
+            local dpC = lvlC and lvlC:FindFirstChild("DungeonPuzzle", true)
+            if dpC then
+                for _, ch in ipairs(dpC:GetChildren()) do
+                    if ch:IsA("BasePart") and ch.Name == "LionTile" then
+                        refRoomFloorY = ch.Position.Y
+                        break
+                    end
+                end
+            end
+        end
+        if not refRoomFloorY and typeof(targetPos) == "Vector3" and Vector3.new(targetPos.X - myPos.X, 0, targetPos.Z - myPos.Z).Magnitude <= 140 then
+            refRoomFloorY = targetPos.Y - 2.0
+        end
+        if refRoomFloorY and myPos.Y > (refRoomFloorY + 20.5) then
+            RaidEngine.ClearDungeonHoverPad()
+            CombatEngine.ClearStanceLock()
+            if State.HRP.Anchored then State.HRP.Anchored = false end
+            NavEngine.RestoreCharacterPhysics()
+            local dropPos = RaidEngine.LastSafeDungeonFloorPos
+            if not dropPos or dropPos.Y > (refRoomFloorY + 12.0) then
+                local rx = (typeof(targetPos) == "Vector3" and Vector3.new(targetPos.X - myPos.X, 0, targetPos.Z - myPos.Z).Magnitude <= 80) and myPos.X or (typeof(targetPos) == "Vector3" and targetPos.X or myPos.X)
+                local rz = (typeof(targetPos) == "Vector3" and Vector3.new(targetPos.X - myPos.X, 0, targetPos.Z - myPos.Z).Magnitude <= 80) and myPos.Z or (typeof(targetPos) == "Vector3" and targetPos.Z or myPos.Z)
+                dropPos = Vector3.new(rx, refRoomFloorY + 3.8, rz)
+            end
+            State.HRP.CFrame = CFrame.new(dropPos)
+            State.HRP.AssemblyLinearVelocity = Vector3.zero
+            State.HRP.AssemblyAngularVelocity = Vector3.zero
+            return 0.10
+        end
     end
 
     -- 3. ESCAPE COLLAPSE STEP (Step 6): top priority! Mute attacks, ignore mobs, race straight to Moon Gate (Door_B)
@@ -23638,26 +23873,38 @@ function RaidEngine.StepDungeonRun()
         end
 
         local prompt, pPos = exactPrompt, exactPos
-        if not prompt then
-            prompt, pPos = RaidEngine.FindDungeonPrompt(function(pr)
-                if pr.Name == "DungeonRevive" or pr.Name == "DungeonLion" then return false end
-                if stepType == "PillarCharge" or stepType == "PillarCore" then
-                    local act = tostring(pr.ActionText or ""):lower()
-                    local obj = tostring(pr.ObjectText or ""):lower()
-                    return pr.Name == "DungeonPillar" or act:find("charge", 1, true) ~= nil or act:find("awaken", 1, true) ~= nil or act:find("channel", 1, true) ~= nil or act:find("activate", 1, true) ~= nil or obj:find("pillar", 1, true) ~= nil or obj:find("core", 1, true) ~= nil
-                else
-                    local act = tostring(pr.ActionText or ""):lower()
-                    local obj = tostring(pr.ObjectText or ""):lower()
-                    return act:find("awaken", 1, true) ~= nil or act:find("light", 1, true) ~= nil or act:find("activate", 1, true) ~= nil or obj:find("statue", 1, true) ~= nil or obj:find("crystal", 1, true) ~= nil
-                end
-            end, preferPos)
+        RaidEngine.DungeonPromptSkipUntil = RaidEngine.DungeonPromptSkipUntil or {}
+        local nowPr = os.clock()
+        local function isPromptEligible(pr, allowSkipped)
+            if pr.Name == "DungeonRevive" or pr.Name == "DungeonLion" then return false end
+            if not allowSkipped and (RaidEngine.DungeonPromptSkipUntil[pr] or 0) > nowPr then
+                return false
+            end
+            if stepType == "PillarCharge" or stepType == "PillarCore" then
+                local act = tostring(pr.ActionText or ""):lower()
+                local obj = tostring(pr.ObjectText or ""):lower()
+                local pNm = pr.Parent and tostring(pr.Parent.Name or ""):lower() or ""
+                local gpNm = (pr.Parent and pr.Parent.Parent) and tostring(pr.Parent.Parent.Name or ""):lower() or ""
+                return pr.Name == "DungeonPillar" or act:find("charge", 1, true) ~= nil or act:find("awaken", 1, true) ~= nil or act:find("channel", 1, true) ~= nil or act:find("activate", 1, true) ~= nil or obj:find("pillar", 1, true) ~= nil or obj:find("core", 1, true) ~= nil or pNm:find("pillar", 1, true) ~= nil or gpNm:find("pillar", 1, true) ~= nil or pNm:find("core", 1, true) ~= nil or gpNm:find("core", 1, true) ~= nil
+            else
+                local act = tostring(pr.ActionText or ""):lower()
+                local obj = tostring(pr.ObjectText or ""):lower()
+                return act:find("awaken", 1, true) ~= nil or act:find("light", 1, true) ~= nil or act:find("activate", 1, true) ~= nil or obj:find("statue", 1, true) ~= nil or obj:find("crystal", 1, true) ~= nil
+            end
         end
-        -- Secondary fallback: if named filter missed a pillar/objective prompt near targetPos, grab any enabled objective prompt within 35 studs of targetPos
+        if not prompt then
+            prompt, pPos = RaidEngine.FindDungeonPrompt(function(pr) return isPromptEligible(pr, false) end, preferPos)
+        end
+        if not prompt then
+            -- If all eligible prompts are temporarily skipped, retry the closest one immediately
+            prompt, pPos = RaidEngine.FindDungeonPrompt(function(pr) return isPromptEligible(pr, true) end, preferPos)
+        end
+        -- Secondary fallback: if named filter missed a pillar/objective prompt near targetPos, grab ANY enabled objective prompt within 120 studs of targetPos
         if not prompt and typeof(targetPos) == "Vector3" then
             local candPr, candPos = RaidEngine.FindDungeonPrompt(function(pr)
                 return pr.Name ~= "DungeonRevive" and pr.Name ~= "DungeonLion"
             end, targetPos)
-            if candPr and candPos and Vector3.new(candPos.X - targetPos.X, 0, candPos.Z - targetPos.Z).Magnitude <= 35.0 then
+            if candPr and candPos and Vector3.new(candPos.X - targetPos.X, 0, candPos.Z - targetPos.Z).Magnitude <= 120.0 then
                 prompt, pPos = candPr, candPos
             end
         end
@@ -23666,31 +23913,42 @@ function RaidEngine.StepDungeonRun()
             local attPos = (prompt.Parent and prompt.Parent:IsA("Attachment")) and prompt.Parent.WorldPosition or pPos
             local rawMaxAct = tonumber(prompt.MaxActivationDistance) or 16
             -- Keep safely inside server activation radius so minor knockback or server RTT never cancels a hold
-            local maxAct3D = math.max(6.0, rawMaxAct - 3.5)
+            local maxAct3D = math.max(7.0, rawMaxAct - 2.5)
             local useAbove = (Config.DungeonPressFromAbove == true) and not RaidEngine.DungeonAboveFail[prompt]
             RaidEngine.DungeonGroundFailCount = RaidEngine.DungeonGroundFailCount or {}
 
             if useAbove then
-                -- Hover safely OUTSIDE any solid Pillar/Statue mesh on the invisible air-pad at floorY + DungeonHoverHeight
-                -- (prevents going inside statues / black screens, stays above ground mobs & below anti-reset ceiling!)
+                -- Hover safely OUTSIDE any solid Pillar/Statue mesh on the invisible air-pad at floorY + safe height
+                -- Strictly capped inside 3D MaxActivationDistance AND below ceiling so high DungeonHoverHeight (e.g. 14.5) never puts us out of range on the last Pillar!
                 local standOff = (NavEngine and NavEngine.GetCharacterStandOffset and NavEngine.GetCharacterStandOffset()) or 3.4
                 local dirOut = Vector3.new(myPos.X - attPos.X, 0, myPos.Z - attPos.Z)
                 dirOut = (dirOut.Magnitude > 0.1) and dirOut.Unit or Vector3.new(1, 0, 0)
-                -- Measure real room floor OUTSIDE the statue/pillar so we never stack height on top of a tall mesh!
-                local floorSample = Vector3.new(attPos.X + dirOut.X * math.min(maxAct3D * 0.8, 12.0), attPos.Y, attPos.Z + dirOut.Z * math.min(maxAct3D * 0.8, 12.0))
-                local gFloor = RaidEngine.GroundDungeonPoint(floorSample, myPos.Y) or RaidEngine.GroundDungeonPoint(myPos, myPos.Y)
-                local baseFloorY = (gFloor and (gFloor.Y - standOff - 0.25)) or (attPos.Y - 4.0)
-                local safeH = math.clamp(tonumber(Config.DungeonHoverHeight) or 9.5, 6.5, 14.5)
-                local aboveY = math.min(baseFloorY + safeH, attPos.Y + maxAct3D - 2.0)
+                local sampleR = math.min(maxAct3D * 0.85, 13.0)
+                local s1 = Vector3.new(attPos.X + dirOut.X * sampleR, attPos.Y, attPos.Z + dirOut.Z * sampleR)
+                local s2 = Vector3.new(attPos.X - dirOut.X * sampleR, attPos.Y, attPos.Z - dirOut.Z * sampleR)
+                local gf1 = RaidEngine.GroundDungeonPoint(s1, myPos.Y)
+                local gf2 = RaidEngine.GroundDungeonPoint(s2, myPos.Y)
+                local gFloorY = nil
+                if gf1 and gf2 then
+                    gFloorY = math.min(gf1.Y, gf2.Y)
+                elseif gf1 or gf2 then
+                    gFloorY = (gf1 or gf2).Y
+                end
+                local baseFloorY = gFloorY and (gFloorY - standOff - 0.25) or (attPos.Y - 4.0)
+                local safeH = math.clamp(tonumber(Config.DungeonHoverHeight) or 9.5, 5.5, 14.5)
+                -- Reserve enough horizontal budget outside the pillar wall so (abovePos - attPos).Magnitude ALWAYS stays <= maxAct3D!
+                local maxDyInRange = math.max(3.0, maxAct3D * 0.58)
+                local aboveY = math.min(baseFloorY + safeH, attPos.Y + maxDyInRange)
                 local allowTop = (stepType ~= "PillarCharge" and stepType ~= "PillarCore")
                 local abovePos = RaidEngine.GetClearOutsidePromptPos(prompt, attPos, pPos, aboveY, maxAct3D, allowTop)
 
-                RaidEngine.EnsureDungeonHoverPad(abovePos.X, baseFloorY, abovePos.Z, aboveY - baseFloorY)
+                local clampedHoverY = RaidEngine.EnsureDungeonHoverPad(abovePos.X, baseFloorY, abovePos.Z, aboveY - baseFloorY)
+                abovePos = Vector3.new(abovePos.X, clampedHoverY, abovePos.Z)
                 if State.HRP and State.HRP.Anchored then State.HRP.Anchored = false end
                 if (abovePos - myPos).Magnitude > 2.4 then
                     RaidEngine.MoveOnDungeonFloor(abovePos, 1.8, attPos, true)
                     myPos = State.HRP and State.HRP.Position or myPos
-                    RaidEngine.EnsureDungeonHoverPad(myPos.X, baseFloorY, myPos.Z, aboveY - baseFloorY)
+                    RaidEngine.EnsureDungeonHoverPad(myPos.X, baseFloorY, myPos.Z, clampedHoverY - baseFloorY)
                     if (abovePos - myPos).Magnitude > 6.0 then
                         return 0.08
                     end
@@ -23704,7 +23962,7 @@ function RaidEngine.StepDungeonRun()
                 RaidEngine.StatusText = RaidEngine.DungeonStatusText
                 -- Stand on the solid air-pad (unanchored Running state -> no Freefall anti-fly reset!) while firing the hold prompt
                 local acted, changed = RaidEngine.TriggerDungeonPrompt(prompt, 0.55, false)
-                -- Central Pillar stuck fix: only count real (non-debounced) attempts; after 2 consecutive no-change holds, fall back to ground side press!
+                -- Central Pillar / Last Pillar stuck fix: only count real (non-debounced) attempts; after 2 consecutive no-change holds, fall back to ground side press!
                 if acted and not changed and prompt.Parent and prompt.Enabled then
                     RaidEngine.DungeonAboveFailCount[prompt] = (RaidEngine.DungeonAboveFailCount[prompt] or 0) + 1
                     if RaidEngine.DungeonAboveFailCount[prompt] >= 2 then
@@ -23713,6 +23971,7 @@ function RaidEngine.StepDungeonRun()
                     end
                 elseif changed then
                     RaidEngine.DungeonAboveFailCount[prompt] = 0
+                    RaidEngine.DungeonGroundFailCount[prompt] = 0
                 end
                 if not prompt.Parent or not prompt.Enabled then
                     RaidEngine.ClearDungeonHoverPad()
@@ -23723,21 +23982,28 @@ function RaidEngine.StepDungeonRun()
                 if State.HRP and State.HRP.Anchored then State.HRP.Anchored = false end
                 local failCnt = RaidEngine.DungeonGroundFailCount[prompt] or 0
                 local cur3D = (attPos - myPos).Magnitude
-                local tightDist = (failCnt > 0) and math.min(maxAct3D * 0.70, 7.5) or maxAct3D
+                local tightDist = (failCnt > 0) and math.max(5.5, math.min(maxAct3D * 0.80, 9.0)) or maxAct3D
+                -- If grounded hold failed 3+ times on this pillar (e.g. mobs interrupting/body-blocking), clear nearby mobs first & rotate around pillar!
+                if failCnt >= 3 then
+                    local defended, defDelay = RaidEngine.DefendCloseDungeonMob(22.0)
+                    if defended then
+                        return defDelay or 0.08
+                    end
+                end
                 if cur3D > tightDist or failCnt >= 1 then
-                    local standNear = RaidEngine.GetClearOutsidePromptPos(prompt, attPos, pPos, myPos.Y, tightDist, false)
+                    local standNear = RaidEngine.GetClearOutsidePromptPos(prompt, attPos, pPos, attPos.Y, tightDist, false)
                     -- On repeated failure (e.g. mob/pillar-corner occlusion or server desync), step around the Pillar by +90 deg per retry
                     if failCnt >= 1 then
                         local ang = (failCnt % 4) * (math.pi * 0.5)
-                        local rad = math.max(4.0, math.min(tightDist - 1.0, 6.8))
-                        local probePos = Vector3.new(attPos.X + math.cos(ang) * rad, myPos.Y, attPos.Z + math.sin(ang) * rad)
-                        standNear = RaidEngine.GetClearOutsidePromptPos(prompt, attPos, probePos, myPos.Y, tightDist, false)
+                        local rad = math.max(4.5, math.min(tightDist - 0.8, 7.5))
+                        local probePos = Vector3.new(attPos.X + math.cos(ang) * rad, attPos.Y, attPos.Z + math.sin(ang) * rad)
+                        standNear = RaidEngine.GetClearOutsidePromptPos(prompt, attPos, probePos, attPos.Y, tightDist, false)
                     end
-                    standNear = RaidEngine.GroundDungeonPoint(standNear, myPos.Y) or standNear
+                    standNear = RaidEngine.GroundDungeonPoint(standNear, attPos.Y) or standNear
                     RaidEngine.MoveOnDungeonFloor(standNear, 1.5, pPos, true)
                     myPos = State.HRP and State.HRP.Position or myPos
                     cur3D = (attPos - myPos).Magnitude
-                    if cur3D > maxAct3D + 1.2 then
+                    if cur3D > maxAct3D + 1.5 then
                         return 0.08
                     end
                 end
@@ -23747,6 +24013,11 @@ function RaidEngine.StepDungeonRun()
                 local acted, changed = RaidEngine.TriggerDungeonPrompt(prompt, 0.55, false)
                 if acted and not changed and prompt.Parent and prompt.Enabled then
                     RaidEngine.DungeonGroundFailCount[prompt] = failCnt + 1
+                    -- After 4 failed grounded retries, briefly skip this prompt for 6s so another active pillar in the room gets tried first!
+                    if (failCnt + 1) >= 4 then
+                        RaidEngine.DungeonPromptSkipUntil[prompt] = os.clock() + 6.0
+                        RaidEngine.DungeonGroundFailCount[prompt] = 0
+                    end
                 elseif changed then
                     RaidEngine.DungeonGroundFailCount[prompt] = 0
                 end
@@ -24556,12 +24827,73 @@ function RaidEngine.FlushAndQueueTeleport()
     end
 end
 
+-- Cleanly cancels any active Dungeon Matchmaking search/invite when Multi-Activity switches away from Dungeons
+function RaidEngine.CancelMatchmakingIfActive()
+    local mm = RaidEngine.MatchmakingState
+    if type(mm) == "table" and (mm.Mode == "Searching" or mm.Mode == "Found") then
+        if mm.Mode == "Found" and mm.Id and Remotes.MatchmakingRespond then
+            pcall(function() Remotes.MatchmakingRespond:InvokeServer(mm.Id, false) end)
+        end
+        if Remotes.MatchmakingCancel then
+            pcall(function() Remotes.MatchmakingCancel:InvokeServer() end)
+        end
+        RaidEngine.MatchmakingState = { Mode = "Idle" }
+        RaidEngine.MatchmakingStateAt = os.clock()
+    end
+end
+
+-- Cleanly exits Abyss Lobby back to Main Island (handles Dungeons, Tower Of Hell, and Guild Boss fallback)
+function RaidEngine.ExitAbyssLobbyToIsland(isAuto)
+    if not RaidEngine.IsInAbyssLobby() then return true end
+    local prox = workspace:FindFirstChild("Proximity")
+    local retStand = prox and prox:FindFirstChild("AbyssReturn")
+    if retStand and State.HRP then
+        local retPos = retStand:IsA("BasePart") and retStand.Position or retStand:GetPivot().Position
+        local retPrompt = retStand:FindFirstChildWhichIsA("ProximityPrompt", true)
+        if RaidEngine.MoveToPartySpot(retPos, 8, "Abyss Exit", false) and retPrompt then
+            if typeof(fireproximityprompt) == "function" then
+                pcall(function() fireproximityprompt(retPrompt, 0) end)
+            else
+                pcall(function() retPrompt:InputHoldBegin(); task.wait(0.25); retPrompt:InputHoldEnd() end)
+            end
+            return true
+        end
+    end
+    if Remotes.TeleportToIsland then
+        local okT, resT = pcall(function() return Remotes.TeleportToIsland:InvokeServer("Crimson Sakura Isles") end)
+        if okT and resT ~= false then return true end
+    end
+    return false
+end
+
+function RaidEngine.PauseTicketFarmForMultiAct()
+    if Config.MultiWorldTicketFarm then
+        Config.MultiActSavedTicketMode = "MultiWorld"
+        Config.MultiWorldTicketFarm = false
+    elseif Config.AutoAsuraToTower then
+        Config.MultiActSavedTicketMode = "Asura"
+        Config.AutoAsuraToTower = false
+    end
+end
+
+function RaidEngine.RestoreTicketFarmForMultiAct()
+    local saved = tostring(Config.MultiActSavedTicketMode or "")
+    if saved == "MultiWorld" then
+        Config.MultiWorldTicketFarm = true
+        Config.MultiActSavedTicketMode = ""
+    elseif saved == "Asura" then
+        Config.AutoAsuraToTower = true
+        Config.MultiActSavedTicketMode = ""
+    end
+end
+
 function RaidEngine.StepMultiActivityOrchestrator()
     local plan = RaidEngine.EvaluateMultiActivityPlan(false)
     RaidEngine.LastMultiActPlan = plan
     RaidEngine.UpdateMultiActivityStatusUI(plan)
     if not Config.MultiActEnabled then
         RaidEngine.MultiActGuildArrivedAt = nil
+        RaidEngine.MultiActForceExitDungeon = false
         return
     end
 
@@ -24573,6 +24905,15 @@ function RaidEngine.StepMultiActivityOrchestrator()
     local inTowerRun = (not inDungeon) and (not inAbyssRun) and (not inGuild)
         and (RaidEngine.RaidPlaceSet[game.PlaceId] == true or workspace:FindFirstChild("RaidLevels") ~= nil)
     local inBossArena = (not inGuild) and (not inDungeon) and (not inAbyssRun) and (RaidEngine.GetActiveBossArena() ~= nil)
+
+    -- Clear force-exit dungeon flag whenever Dungeons is the active target (or we left the Dungeon)
+    if plan.action == "DUNGEONS" or not inDungeon then
+        RaidEngine.MultiActForceExitDungeon = false
+    end
+    -- Cancel stray Dungeon Matchmaking queues whenever switching to Guild Boss, Abyss, or Tower Of Hell
+    if plan.action ~= "DUNGEONS" then
+        RaidEngine.CancelMatchmakingIfActive()
+    end
 
     -- Pause AutoMine / AutoMobFarm cleanly while Multi-Activity AFK owns routing
     if Config.AutoMine then
@@ -24592,9 +24933,7 @@ function RaidEngine.StepMultiActivityOrchestrator()
     -- PRIORITY 1: GUILD BOSS (6-Hour Schedule + Pre-Spawn Early Travel)
     -- =================================================================
     if plan.action == "GUILD_BOSS" then
-        -- Suspend ticket-farm overrides while routing to Guild Boss
-        if Config.AutoAsuraToTower then Config.AutoAsuraToTower = false end
-        if Config.MultiWorldTicketFarm then Config.MultiWorldTicketFarm = false end
+        RaidEngine.PauseTicketFarmForMultiAct()
 
         if inGuild then
             RaidEngine.MultiActGuildArrivedAt = RaidEngine.MultiActGuildArrivedAt or now
@@ -24612,8 +24951,11 @@ function RaidEngine.StepMultiActivityOrchestrator()
                 end
                 if (now - waitSince) >= (waitLimitMin * 60) then
                     Config.MultiActGuildDoneDay = gb.curDay
+                    Config.MultiActGuildDoneUntil = math.max(tonumber(Config.MultiActGuildDoneUntil) or 0, math.floor(gb.nextResetAt or os.time()))
+                    Config.MultiActLastGuildLeaveAt = os.time()
                     RaidEngine.MultiActGuildArrivedAt = nil
                     RaidEngine.MultiActGuildPostResetAt = nil
+                    if ConfigManager and type(ConfigManager.Save) == "function" then pcall(ConfigManager.Save) end
                     RaidEngine.FlushAndQueueTeleport()
                     RaidEngine.Notify("Multi-Activity AFK", string.format("Guild Boss not summoned within %dm -> Returning to resume farm!", waitLimitMin), 4.0)
                     if Remotes.GuildLeave then
@@ -24636,33 +24978,73 @@ function RaidEngine.StepMultiActivityOrchestrator()
                 Config.MultiActInterruptedActivity = "Abyss"
                 if ConfigManager and ConfigManager.Save then pcall(ConfigManager.Save) end
             end
-            if (now - (RaidEngine.LastMultiActSwitchAt or 0)) >= 4.0 then
-                RaidEngine.LastMultiActSwitchAt = now
-                RaidEngine.Notify("Multi-Activity AFK", "Pausing Abyss for Guild Boss (Priority 1)!", 3.5)
-                RaidEngine.SyncMultiActToggles(false, false, "Guild Boss")
-                if inAbyssRun then
-                    RaidEngine.LeaveRun(true)
-                elseif inAbyssLobby then
-                    -- Exit Abyss Lobby to main island, or travel directly if GuildTravel works from lobby
+            if inAbyssRun then
+                -- Keep AutoRaid ON while still inside an Abyss floor so we NEVER freeze mid-combat if server blocks mid-floor Leave!
+                -- Flag PendingAbyssLeave so the instant CardOffer opens (or floor finishes), AbyssCardOffer calls InvokeAbyssLeave(true) cleanly!
+                RaidEngine.PendingAbyssLeave = true
+                RaidEngine.SyncMultiActToggles(true, false, "Abyss")
+                if (now - (RaidEngine.LastMultiActSwitchAt or 0)) >= 5.0 then
+                    RaidEngine.LastMultiActSwitchAt = now
+                    RaidEngine.Notify("Multi-Activity AFK", "Guild Boss Priority 1 -> Exiting Abyss cleanly!", 3.5)
+                    RaidEngine.FlushAndQueueTeleport()
+                    if Remotes.GuildTravel then
+                        local okD, resD = pcall(function() return Remotes.GuildTravel:InvokeServer() end)
+                        if okD and resD ~= false then return end
+                    end
+                    if RaidEngine.IsEnded and Remotes.RaidGoToIsland then
+                        pcall(function() Remotes.RaidGoToIsland:InvokeServer() end)
+                        return
+                    end
+                    if RaidEngine.IsAbyssCardOfferOpen() then
+                        RaidEngine.InvokeAbyssLeave(true)
+                    else
+                        local okL, resL = RaidEngine.InvokeAbyssLeave(false)
+                        if (not okL or resL == false) and Remotes.TeleportToIsland then
+                            pcall(function() Remotes.TeleportToIsland:InvokeServer("Crimson Sakura Isles") end)
+                        end
+                    end
+                end
+            else
+                -- In Abyss Lobby: travel directly to Guild Island (or exit Abyss Lobby cleanly to Main Island)
+                if (now - (RaidEngine.LastMultiActSwitchAt or 0)) >= 4.5 then
+                    RaidEngine.LastMultiActSwitchAt = now
+                    RaidEngine.Notify("Multi-Activity AFK", "Pausing Abyss for Guild Boss (Priority 1)!", 3.5)
                     if Remotes.GuildTravel then
                         RaidEngine.FlushAndQueueTeleport()
                         local okDirect, resDirect = pcall(function() return Remotes.GuildTravel:InvokeServer() end)
                         if okDirect and resDirect ~= false then return end
                     end
-                    RaidEngine.CreateAndStartParty("Guild Boss", Config.RaidTier, true, false)
+                    RaidEngine.ExitAbyssLobbyToIsland(true)
                 end
             end
             return
         end
 
-        -- If currently inside Tower Of Hell, Eclipse Temple Dungeon, or an Overworld Boss Arena -> exit cleanly to Island first!
+        -- If currently inside Tower Of Hell, Eclipse Temple Dungeon, or an Overworld Boss Arena -> exit cleanly without freezing combat!
         if inDungeon or inTowerRun or inBossArena then
-            if (now - (RaidEngine.LastMultiActSwitchAt or 0)) >= 4.5 then
+            if inDungeon then
+                -- Override Mine-Only cave stay while exiting so Eclipse Temple never stalls indefinitely!
+                RaidEngine.MultiActForceExitDungeon = true
+                RaidEngine.SyncMultiActToggles(false, true)
+            else
+                RaidEngine.SyncMultiActToggles(true, false)
+            end
+            if (now - (RaidEngine.LastMultiActSwitchAt or 0)) >= 5.5 then
                 RaidEngine.LastMultiActSwitchAt = now
-                RaidEngine.Notify("Multi-Activity AFK", string.format("Pausing %s for Guild Boss (%s)!", inDungeon and "Dungeon" or "Tower/Boss", tostring(plan.reason)), 3.5)
-                RaidEngine.SyncMultiActToggles(false, false, "Guild Boss")
+                RaidEngine.Notify("Multi-Activity AFK", string.format("Switching from %s to Guild Boss (%s)!", inDungeon and "Dungeon" or "Tower/Boss", tostring(plan.reason)), 3.5)
                 RaidEngine.FlushAndQueueTeleport()
-                RaidEngine.LeaveRun(false)
+                if Remotes.GuildTravel then
+                    local okD, resD = pcall(function() return Remotes.GuildTravel:InvokeServer() end)
+                    if okD and resD ~= false then return end
+                end
+                if RaidEngine.IsEnded and Remotes.RaidGoToIsland then
+                    pcall(function() Remotes.RaidGoToIsland:InvokeServer() end)
+                    return
+                end
+                if Remotes.TeleportToIsland then
+                    local okP, resP = pcall(function() return Remotes.TeleportToIsland:InvokeServer("Crimson Sakura Isles") end)
+                    if okP and resP ~= false then return end
+                end
             end
             return
         end
@@ -24680,6 +25062,22 @@ function RaidEngine.StepMultiActivityOrchestrator()
     if inGuild then
         if (now - (RaidEngine.LastMultiActSwitchAt or 0)) >= 4.5 then
             RaidEngine.LastMultiActSwitchAt = now
+            -- Always persist done-day, ResetsAt, and departure timestamp synchronously BEFORE calling GuildLeave so Main Island NEVER ping-pongs back!
+            local leaveNow = os.time()
+            pcall(function()
+                local st = workspace:GetServerTimeNow()
+                if type(st) == "number" and st > 1700000000 then leaveNow = math.floor(st) end
+            end)
+            Config.MultiActLastGuildLeaveAt = leaveNow
+            if plan.gb then
+                if plan.gb.gbs and plan.gb.gbs.Defeated == true then
+                    Config.MultiActGuildDoneDay = plan.gb.curDay
+                    Config.MultiActGuildDoneUntil = math.max(tonumber(Config.MultiActGuildDoneUntil) or 0, math.floor(plan.gb.nextResetAt or leaveNow))
+                end
+            end
+            if ConfigManager and type(ConfigManager.Save) == "function" then
+                pcall(ConfigManager.Save)
+            end
             RaidEngine.Notify("Multi-Activity AFK", "Guild Boss done -> Leaving Guild Island to resume " .. tostring(plan.label) .. "!", 3.5)
             RaidEngine.FlushAndQueueTeleport()
             if Remotes.GuildLeave then
@@ -24693,19 +25091,35 @@ function RaidEngine.StepMultiActivityOrchestrator()
     -- PRIORITY 2: ABYSS (12-Hour Schedule)
     -- =================================================================
     if plan.action == "ABYSS" then
+        RaidEngine.PauseTicketFarmForMultiAct()
+        -- Clear stale PendingAbyssLeave from any prior Guild Boss interrupt so resumed Abyss runs cleanly!
+        if not inAbyssRun then
+            RaidEngine.PendingAbyssLeave = false
+        end
         if inDungeon or inTowerRun or inBossArena then
-            if (now - (RaidEngine.LastMultiActSwitchAt or 0)) >= 4.5 then
+            -- Never turn off combat mid-run if server blocks mid-run exit; try Portal/GoToIsland or let RaidEnded exit cleanly!
+            if inDungeon then
+                RaidEngine.MultiActForceExitDungeon = true
+                RaidEngine.SyncMultiActToggles(false, true)
+            else
+                RaidEngine.SyncMultiActToggles(true, false)
+            end
+            if (now - (RaidEngine.LastMultiActSwitchAt or 0)) >= 5.5 then
                 RaidEngine.LastMultiActSwitchAt = now
-                RaidEngine.Notify("Multi-Activity AFK", "Abyss opened (12h refresh) -> Pausing Main Farm to switch to Abyss!", 3.5)
-                RaidEngine.SyncMultiActToggles(false, false, "Abyss")
+                RaidEngine.Notify("Multi-Activity AFK", "Abyss opened (12h refresh) -> Switching from Main Farm to Abyss!", 3.5)
                 RaidEngine.FlushAndQueueTeleport()
-                RaidEngine.LeaveRun(false)
+                if RaidEngine.IsEnded and Remotes.RaidGoToIsland then
+                    pcall(function() Remotes.RaidGoToIsland:InvokeServer() end)
+                    return
+                end
+                if Remotes.TeleportToIsland then
+                    local okP, resP = pcall(function() return Remotes.TeleportToIsland:InvokeServer("Crimson Sakura Isles") end)
+                    if okP and resP ~= false then return end
+                end
             end
             return
         end
 
-        if Config.AutoAsuraToTower then Config.AutoAsuraToTower = false end
-        if Config.MultiWorldTicketFarm then Config.MultiWorldTicketFarm = false end
         Config.RaidAutoCreateStart = true
         RaidEngine.SyncMultiActToggles(true, false, "Abyss")
         return
@@ -24720,20 +25134,48 @@ function RaidEngine.StepMultiActivityOrchestrator()
     end
 
     if plan.action == "DUNGEONS" then
-        if inAbyssRun or inTowerRun or inBossArena then
-            if (now - (RaidEngine.LastMultiActSwitchAt or 0)) >= 4.5 then
+        RaidEngine.PauseTicketFarmForMultiAct()
+        if inAbyssRun then
+            RaidEngine.PendingAbyssLeave = true
+            RaidEngine.SyncMultiActToggles(true, false, "Abyss")
+            if (now - (RaidEngine.LastMultiActSwitchAt or 0)) >= 5.5 then
                 RaidEngine.LastMultiActSwitchAt = now
-                RaidEngine.SyncMultiActToggles(false, true)
                 RaidEngine.FlushAndQueueTeleport()
-                RaidEngine.LeaveRun(false)
+                if RaidEngine.IsEnded and Remotes.RaidGoToIsland then
+                    pcall(function() Remotes.RaidGoToIsland:InvokeServer() end)
+                    return
+                end
+                if RaidEngine.IsAbyssCardOfferOpen() then
+                    RaidEngine.InvokeAbyssLeave(true)
+                else
+                    local okL, resL = RaidEngine.InvokeAbyssLeave(false)
+                    if (not okL or resL == false) and Remotes.TeleportToIsland then
+                        pcall(function() Remotes.TeleportToIsland:InvokeServer("Crimson Sakura Isles") end)
+                    end
+                end
+            end
+            return
+        end
+        if inTowerRun or inBossArena then
+            RaidEngine.SyncMultiActToggles(true, false)
+            if (now - (RaidEngine.LastMultiActSwitchAt or 0)) >= 5.5 then
+                RaidEngine.LastMultiActSwitchAt = now
+                RaidEngine.FlushAndQueueTeleport()
+                if RaidEngine.IsEnded and Remotes.RaidGoToIsland then
+                    pcall(function() Remotes.RaidGoToIsland:InvokeServer() end)
+                    return
+                end
+                if Remotes.TeleportToIsland then
+                    local okP, resP = pcall(function() return Remotes.TeleportToIsland:InvokeServer("Crimson Sakura Isles") end)
+                    if okP and resP ~= false then return end
+                end
             end
             return
         end
         if inAbyssLobby then
             if (now - (RaidEngine.LastMultiActSwitchAt or 0)) >= 4.5 then
                 RaidEngine.LastMultiActSwitchAt = now
-                -- Exit Abyss Lobby back to Main Island so Matchmaking/Dungeon can queue
-                RaidEngine.CreateAndStartParty("Eclipse Temple", 1, true, true)
+                RaidEngine.ExitAbyssLobbyToIsland(true)
             end
             return
         end
@@ -24743,12 +25185,49 @@ function RaidEngine.StepMultiActivityOrchestrator()
     end
 
     -- Main Farm == "Tower Of Hell"
-    if inDungeon or inAbyssRun then
+    RaidEngine.RestoreTicketFarmForMultiAct()
+    if inAbyssRun then
+        RaidEngine.PendingAbyssLeave = true
+        RaidEngine.SyncMultiActToggles(true, false, "Abyss")
+        if (now - (RaidEngine.LastMultiActSwitchAt or 0)) >= 5.5 then
+            RaidEngine.LastMultiActSwitchAt = now
+            RaidEngine.FlushAndQueueTeleport()
+            if RaidEngine.IsEnded and Remotes.RaidGoToIsland then
+                pcall(function() Remotes.RaidGoToIsland:InvokeServer() end)
+                return
+            end
+            if RaidEngine.IsAbyssCardOfferOpen() then
+                RaidEngine.InvokeAbyssLeave(true)
+            else
+                local okL, resL = RaidEngine.InvokeAbyssLeave(false)
+                if (not okL or resL == false) and Remotes.TeleportToIsland then
+                    pcall(function() Remotes.TeleportToIsland:InvokeServer("Crimson Sakura Isles") end)
+                end
+            end
+        end
+        return
+    end
+    if inAbyssLobby then
         if (now - (RaidEngine.LastMultiActSwitchAt or 0)) >= 4.5 then
             RaidEngine.LastMultiActSwitchAt = now
-            RaidEngine.SyncMultiActToggles(true, false, "Tower Of Hell")
+            RaidEngine.ExitAbyssLobbyToIsland(true)
+        end
+        return
+    end
+    if inDungeon then
+        RaidEngine.MultiActForceExitDungeon = true
+        RaidEngine.SyncMultiActToggles(false, true)
+        if (now - (RaidEngine.LastMultiActSwitchAt or 0)) >= 5.5 then
+            RaidEngine.LastMultiActSwitchAt = now
             RaidEngine.FlushAndQueueTeleport()
-            RaidEngine.LeaveRun(false)
+            if RaidEngine.IsEnded and Remotes.RaidGoToIsland then
+                pcall(function() Remotes.RaidGoToIsland:InvokeServer() end)
+                return
+            end
+            if Remotes.TeleportToIsland then
+                local okP, resP = pcall(function() return Remotes.TeleportToIsland:InvokeServer("Crimson Sakura Isles") end)
+                if okP and resP ~= false then return end
+            end
         end
         return
     end
@@ -25345,7 +25824,7 @@ function MiscEngine.GetQueueTeleportFunc()
     return nil
 end
 
-MiscEngine.DefaultLoaderCode = 'loadstring(game:HttpGet("https://raw.githubusercontent.com/juanjesusmcsalad/some-silly-pathfinding/refs/heads/main/re"))()'
+MiscEngine.DefaultLoaderCode = 'https://raw.githubusercontent.com/juanjesusmcsalad/some-silly-pathfinding/refs/heads/main/re'
 
 function MiscEngine.ResolveAutoExecPayload()
     local innerCode = MiscEngine.DefaultLoaderCode
@@ -27479,24 +27958,9 @@ function PotionEngine.RiseToSafeAirForDrink()
     local safeCF = nil
     local inDungeon = RaidEngine and type(RaidEngine.IsInDungeonRun) == "function" and RaidEngine.IsInDungeonRun()
     local inRaidArena = RaidEngine and (RaidEngine.IsInActiveRun() or RaidEngine.GetActiveBossArena() ~= nil)
-    if inDungeon then
-        -- Eclipse Temple room-safe air-drink height: rise straight above current floor (above all mob melee/attacks,
-        -- strictly clamped below cave/room ceilings & well below anti-reset/seal height!)
-        local curP = State.HRP.Position
-        local ex = { State.Character or LocalPlayer.Character, workspace:FindFirstChild("Living"), workspace:FindFirstChild("Debris") }
-        if RaidEngine.DungeonHoverPart then table.insert(ex, RaidEngine.DungeonHoverPart) end
-        local rp = RaycastParams.new()
-        rp.FilterType = Enum.RaycastFilterType.Exclude
-        rp.FilterDescendantsInstances = ex
-        local floorHit = workspace:Raycast(curP + Vector3.new(0, 3.0, 0), Vector3.new(0, -160, 0), rp)
-        local baseFloorY = (floorHit and floorHit.Position and floorHit.Position.Y) or (curP.Y - 3.4)
-        local targetY = math.max(curP.Y + 12.0, baseFloorY + 22.0)
-        local ceilHit = workspace:Raycast(curP + Vector3.new(0, 2.0, 0), Vector3.new(0, 48.0, 0), rp)
-        if ceilHit and ceilHit.Position then
-            targetY = math.min(targetY, ceilHit.Position.Y - 4.5)
-        end
-        targetY = math.max(targetY, baseFloorY + 12.0)
-        safeCF = CFrame.new(curP.X, targetY, curP.Z)
+    if inDungeon and type(RaidEngine.GetDungeonSafeRegenSpot) == "function" then
+        -- Share Eclipse Temple's statue-safe, ceiling-clamped floor calculation so air-drinking NEVER jams into Part 1's ceiling!
+        safeCF = RaidEngine.GetDungeonSafeRegenSpot()
     elseif inRaidArena and type(RaidEngine.GetSafeRegenSpot) == "function" then
         safeCF = select(1, RaidEngine.GetSafeRegenSpot())
     elseif MiningEngine and type(MiningEngine.GetDefenseSkyRegenCF) == "function" then
@@ -37967,6 +38431,8 @@ do
             if val then
                 RaidEngine.DungeonAboveFail = {}
                 RaidEngine.DungeonAboveFailCount = {}
+                RaidEngine.DungeonGroundFailCount = {}
+                RaidEngine.DungeonPromptSkipUntil = {}
             else
                 RaidEngine.ClearDungeonHoverPad()
                 if State.HRP and State.HRP.Anchored then
@@ -38563,6 +39029,7 @@ do
             Config.MultiActEnabled = (val == true)
             if val then
                 RaidEngine.LastMultiActSwitchAt = 0
+                if ConfigManager and type(ConfigManager.Save) == "function" then pcall(ConfigManager.Save) end
                 task.spawn(function()
                     pcall(RaidEngine.StepMultiActivityOrchestrator)
                 end)
@@ -38570,9 +39037,13 @@ do
             else
                 RaidEngine.MultiActGuildArrivedAt = nil
                 RaidEngine.MultiActGuildPostResetAt = nil
+                -- Cleanly pause orchestrated AutoRaid/AutoDungeon so disabling Multi-Activity never leaves RaidMode="Guild Boss" looping!
+                if RaidEngine.NormalizeMode(Config.RaidMode) == "Guild Boss" and Config.AutoRaid then
+                    RaidEngine.SyncMultiActToggles(false, false, Config.MultiActMainFarm == "Dungeons" and "Eclipse Temple" or "Tower Of Hell")
+                end
+                if ConfigManager and type(ConfigManager.Save) == "function" then pcall(ConfigManager.Save) end
                 RaidEngine.UpdateMultiActivityStatusUI()
             end
-            if ConfigManager and ConfigManager.ScheduleSave then ConfigManager.ScheduleSave(0.15) end
         end
     })
 
@@ -38585,6 +39056,7 @@ do
         Callback = function(val)
             local chosen = (val == "Dungeons") and "Dungeons" or "Tower Of Hell"
             Config.MultiActMainFarm = chosen
+            if ConfigManager and type(ConfigManager.Save) == "function" then pcall(ConfigManager.Save) end
             if Config.MultiActEnabled then
                 RaidEngine.LastMultiActSwitchAt = 0
                 task.spawn(function()
@@ -38593,7 +39065,6 @@ do
             else
                 RaidEngine.UpdateMultiActivityStatusUI()
             end
-            if ConfigManager and ConfigManager.ScheduleSave then ConfigManager.ScheduleSave(0.15) end
         end
     })
 
@@ -38620,8 +39091,12 @@ do
         Desc = "Clears this cycle's Guild Boss / Abyss done markers so the orchestrator can re-enter them immediately",
         Callback = function()
             Config.MultiActGuildDoneDay = -1
+            Config.MultiActGuildDoneUntil = 0
+            Config.MultiActLastGuildLeaveAt = 0
             Config.MultiActAbyssDoneWeek = -1
             Config.MultiActInterruptedActivity = ""
+            RaidEngine.CachedRemoteGuildBoss = nil
+            RaidEngine.LastRemoteGuildBossPollAt = 0
             RaidEngine.MultiActGuildArrivedAt = nil
             RaidEngine.MultiActGuildPostResetAt = nil
             if ConfigManager and ConfigManager.ScheduleSave then ConfigManager.ScheduleSave(0.1) end
@@ -40739,6 +41214,7 @@ _G.__TheForge_Cleanup = function()
     RaidEngine.LastMultiActPlan = nil
     RaidEngine.MultiActGuildArrivedAt = nil
     RaidEngine.MultiActGuildPostResetAt = nil
+    RaidEngine.MultiActForceExitDungeon = false
     RaidEngine.GuildBossDefeatedAt = nil
     RaidEngine.LastActivatedMode = nil
     RaidEngine.BossActivateFails = 0
@@ -40768,6 +41244,9 @@ _G.__TheForge_Cleanup = function()
     RaidEngine.DungeonRockTrack = nil
     RaidEngine.LastSafeDungeonFloorPos = nil
     if RaidEngine.DungeonAboveFail then table.clear(RaidEngine.DungeonAboveFail) end
+    if RaidEngine.DungeonAboveFailCount then table.clear(RaidEngine.DungeonAboveFailCount) end
+    if RaidEngine.DungeonGroundFailCount then table.clear(RaidEngine.DungeonGroundFailCount) end
+    if RaidEngine.DungeonPromptSkipUntil then table.clear(RaidEngine.DungeonPromptSkipUntil) end
     RaidEngine.DungeonObjWindowUntil = 0
     RaidEngine.DungeonClearStartAt = nil
     RaidEngine.DungeonSuppressAttack = false
