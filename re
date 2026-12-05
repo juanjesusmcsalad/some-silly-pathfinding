@@ -193,23 +193,7 @@ local function SafeGetController(name, knitPkg)
         end
     end
 
-    -- Scan live GC for the already-started game controller table
-    if typeof(getgc) == "function" then
-        for _, obj in ipairs(getgc(true)) do
-            if type(obj) == "table" and rawget(obj, "Name") == name then
-                if type(rawget(obj, "KnitStart")) == "function"
-                    or type(rawget(obj, "KnitInit")) == "function"
-                    or rawget(obj, "Modules") ~= nil
-                    or rawget(obj, "Replica") ~= nil
-                    or rawget(obj, "replica") ~= nil
-                    or rawget(obj, "ForgeActive") ~= nil then
-                    ControllerCache[name] = obj
-                    return obj
-                end
-            end
-        end
-    end
-
+    -- Try direct ReplicatedStorage.Controllers require FIRST (zero memory overhead, avoids heavy getgc(true) scans!)
     local ctrls = ReplicatedStorage:FindFirstChild("Controllers")
     local mod = ctrls and ctrls:FindFirstChild(name)
     if mod then
@@ -217,6 +201,48 @@ local function SafeGetController(name, knitPkg)
         if type(ctrl) == "table" then
             ControllerCache[name] = ctrl
             return ctrl
+        end
+    end
+
+    -- Scan live GC only as a last resort: prefer zero-allocation C-side filtergc, else globally throttled getgc(true) so concurrent loops NEVER exhaust Luau heap ("not enough memory")!
+    local function isMatchingCtrl(obj)
+        if type(obj) == "table" and rawget(obj, "Name") == name then
+            if type(rawget(obj, "KnitStart")) == "function"
+                or type(rawget(obj, "KnitInit")) == "function"
+                or rawget(obj, "Modules") ~= nil
+                or rawget(obj, "Replica") ~= nil
+                or rawget(obj, "replica") ~= nil
+                or rawget(obj, "ForgeActive") ~= nil then
+                return true
+            end
+        end
+        return false
+    end
+    if typeof(filtergc) == "function" then
+        local okF, found = pcall(filtergc, "table", { KeyValuePairs = { Name = name } }, false)
+        if okF and type(found) == "table" then
+            for _, obj in ipairs(found) do
+                if isMatchingCtrl(obj) then
+                    ControllerCache[name] = obj
+                    return obj
+                end
+            end
+        end
+    elseif typeof(getgc) == "function" then
+        local nowGc = os.clock()
+        if (not _G.__TheForge_InGcScan) and (nowGc - (_G.__TheForge_LastGcScanAt or 0)) >= 15.0 then
+            _G.__TheForge_InGcScan = true
+            _G.__TheForge_LastGcScanAt = nowGc
+            local okGc, gcList = pcall(getgc, true)
+            _G.__TheForge_InGcScan = false
+            if okGc and type(gcList) == "table" then
+                for _, obj in ipairs(gcList) do
+                    if isMatchingCtrl(obj) then
+                        ControllerCache[name] = obj
+                        return obj
+                    end
+                end
+            end
         end
     end
     return nil
@@ -2000,6 +2026,10 @@ UpdateCharacter(LocalPlayer.Character)
 trackConn(LocalPlayer.CharacterAdded:Connect(UpdateCharacter))
 
 local function ResolvePlayerData()
+    -- Zero-allocation fast-path: once PlayerData Replica is cached with valid Inventory, return immediately without touching Knit/GC!
+    if type(State.PlayerData) == "table" and type(State.PlayerData.Data) == "table" and type(State.PlayerData.Data.Inventory) == "table" then
+        return State.PlayerData
+    end
     pcall(function()
         local KnitPkg = safeRequire(ReplicatedStorage.Shared.Packages.Knit)
         local PC = SafeGetController("PlayerController", KnitPkg)
@@ -2016,15 +2046,42 @@ local function ResolvePlayerData()
                 end
             end
         end
-        if not (type(replica) == "table" and type(replica.Data) == "table") and typeof(getgc) == "function" then
-            for _, obj in ipairs(getgc(true)) do
+        if not (type(replica) == "table" and type(replica.Data) == "table") then
+            local function isPlayerReplica(obj)
                 if type(obj) == "table" then
                     local data = rawget(obj, "Data")
                     if type(data) == "table" and type(rawget(data, "Inventory")) == "table" and type(rawget(data, "Favorites")) == "table" then
                         local tok = rawget(obj, "Token")
                         if tok == "PlayerData" or rawget(data, "Gold") ~= nil or rawget(data, "Potions") ~= nil then
+                            return true
+                        end
+                    end
+                end
+                return false
+            end
+            if typeof(filtergc) == "function" then
+                local okF, found = pcall(filtergc, "table", { Keys = { "Data", "Token" } }, false)
+                if okF and type(found) == "table" then
+                    for _, obj in ipairs(found) do
+                        if isPlayerReplica(obj) then
                             replica = obj
                             break
+                        end
+                    end
+                end
+            elseif typeof(getgc) == "function" then
+                local nowGc = os.clock()
+                if (not _G.__TheForge_InGcScan) and (nowGc - (_G.__TheForge_LastGcScanAt or 0)) >= 15.0 then
+                    _G.__TheForge_InGcScan = true
+                    _G.__TheForge_LastGcScanAt = nowGc
+                    local okGc, gcList = pcall(getgc, true)
+                    _G.__TheForge_InGcScan = false
+                    if okGc and type(gcList) == "table" then
+                        for _, obj in ipairs(gcList) do
+                            if isPlayerReplica(obj) then
+                                replica = obj
+                                break
+                            end
                         end
                     end
                 end
@@ -3027,6 +3084,10 @@ end
 -- Computes target CFrame for Auto Farm Mobs ("Behind Enemy (Legit)", "Above Enemy (AC Risk)", or "Under Map (AC Risk)")
 function NavEngine.GetMobFarmCFrame(mob, mode)
     mode = mode or Config.MobFarmPositionMode or "Behind Enemy (Legit)"
+    -- Always fight Asura's Incarnate from grounded Behind Enemy: Above/Under-Map causes Asura's teleports/dives to launch or clip him through the thin 3-stud arena floor into the void!
+    if CombatEngine and type(CombatEngine.IsAsuraBoss) == "function" and CombatEngine.IsAsuraBoss(mob) then
+        mode = "Behind Enemy (Legit)"
+    end
     local isBehind = NavEngine.IsBehindCombatMode(mode)
     local isUnderMap = NavEngine.IsUnderCombatMode(mode)
     local mHRP = mob and (mob:FindFirstChild("HumanoidRootPart") or mob:FindFirstChildWhichIsA("BasePart"))
@@ -3237,7 +3298,11 @@ end
 function NavEngine.GetBossSkillRetreatCFrame(mob, safeDist, mode)
     local mHRP = mob and (mob:FindFirstChild("HumanoidRootPart") or mob:FindFirstChildWhichIsA("BasePart"))
     if not mHRP then return nil end
-    mode = mode or Config.MobFarmPositionMode or "Above Enemy"
+    mode = mode or Config.MobFarmPositionMode or "Behind Enemy (Legit)"
+    -- Keep retreats strictly grounded on the arena floor for Asura so teleport/dive skills never follow an airborne/underground HRP into the void!
+    if CombatEngine and type(CombatEngine.IsAsuraBoss) == "function" and CombatEngine.IsAsuraBoss(mob) then
+        mode = "Behind Enemy (Legit)"
+    end
     safeDist = math.clamp(tonumber(safeDist) or Config.BossSkillSafeDistance or 50.0, 22, 95)
 
     local mobPos = mHRP.Position
@@ -14539,6 +14604,7 @@ do
             return
         end
         if (NavEngine.IsBehindCombatMode(Config.MobFarmPositionMode) and not CombatEngine.UnderDodgeActive)
+            or (CombatEngine.ActiveStanceMob and CombatEngine.IsAsuraBoss(CombatEngine.ActiveStanceMob))
             or (not Config.AutoMobFarm and not Config.AutoRaid and not Config.AutoDungeon and not State.InAutoDefense) then
             CombatEngine.ClearStanceLock()
             return
@@ -14572,6 +14638,15 @@ do
             return
         end
         CombatEngine.SetHoverStance(true)
+        if CombatEngine.UnderDodgeActive then
+            local udMob = CombatEngine.ActiveStanceMob
+            local udHum = udMob and udMob.Parent and udMob:FindFirstChildOfClass("Humanoid")
+            if (not udMob) or (not udMob.Parent) or (not udHum) or udHum.Health <= 0 or now > (CombatEngine.UnderDodgeUntil or 0) then
+                CombatEngine.ActiveSkillName = nil
+                CombatEngine.ClearStanceLock()
+                return
+            end
+        end
         if not CombatEngine.ActiveSkillName then
             local mob = CombatEngine.ActiveStanceMob
             local mHum = mob and mob.Parent and mob:FindFirstChildOfClass("Humanoid")
@@ -14697,9 +14772,13 @@ function CombatEngine.EngageTargetMob(mob, opts)
     CombatEngine.EnsureWeaponEquipped()
 
     local guildNaturalWalk = RaidEngine and type(RaidEngine.IsGuildNaturalWalkActive) == "function" and RaidEngine.IsGuildNaturalWalkActive()
-    local posMode = guildNaturalWalk and "Behind Enemy (Legit)" or (Config.MobFarmPositionMode or "Behind Enemy (Legit)")
-    local isBehind = guildNaturalWalk or NavEngine.IsBehindCombatMode(posMode)
-    local usesAnchorStance = (not guildNaturalWalk) and (not isBehind)
+    local forceAsuraBehind = CombatEngine.IsAsuraBoss(mob)
+    local posMode = (guildNaturalWalk or forceAsuraBehind) and "Behind Enemy (Legit)" or (Config.MobFarmPositionMode or "Behind Enemy (Legit)")
+    local isBehind = guildNaturalWalk or forceAsuraBehind or NavEngine.IsBehindCombatMode(posMode)
+    local usesAnchorStance = (not guildNaturalWalk) and (not forceAsuraBehind) and (not isBehind)
+    if forceAsuraBehind and (CombatEngine.HoverLockActive or CombatEngine.ActiveStanceCF) then
+        CombatEngine.ClearStanceLock()
+    end
 
     -- Natural Walking & Grounded Combat on Guild Island: stay strictly on the ground, walk naturally via Humanoid:MoveTo / PathfindingService, never hover/tween/noclip!
     if guildNaturalWalk then
@@ -14817,7 +14896,8 @@ function CombatEngine.EngageTargetMob(mob, opts)
 
     -- Evade Asura / Boss multi-hit skill moves (Barrage/Quadruple Slash, Decimate, Worldsplitter, Buddha, ProphecyVision)
     -- Spirit Golem skills (Crystal Barrage / Crystal Beam) duck cleanly UNDER the floor so solid floor geometry blocks 75 stud/s shards & beam!
-    local bossSkill = (Config.EvadeBossSkills ~= false) and CombatEngine.GetActiveBossSkill(mob) or nil
+    local allowBossSkillCheck = (Config.EvadeBossSkills ~= false) or (Config.AutoDodgeUnparryable and CombatEngine.IsSpiritGolem(mob))
+    local bossSkill = allowBossSkillCheck and CombatEngine.GetActiveBossSkill(mob) or nil
     if bossSkill then
         CombatEngine.ActiveSkillName = bossSkill.skill
         local guildNatural = RaidEngine and type(RaidEngine.IsGuildNaturalWalkActive) == "function" and RaidEngine.IsGuildNaturalWalkActive()
@@ -14836,6 +14916,7 @@ function CombatEngine.EngageTargetMob(mob, opts)
                 if useUnderDodge then
                     CombatEngine.UnderDodgeActive = true
                     CombatEngine.UnderDodgeUntil = os.clock() + 0.75
+                    CombatEngine.ActiveStanceMob = mob
                 end
                 CombatEngine.SetHoverStance(true)
                 local needSlide = useUnderDodge
@@ -18361,7 +18442,7 @@ end
 -- ===================================================================
 function RaidEngine.RunPreRunIslandMaintenance(forceNow)
     if not State.ModulesReady then return false end
-    if RaidEngine.IsInAbyssLobby() or RaidEngine.IsInActiveRun() or RaidEngine.IsInDungeonRun() then return false end
+    if RaidEngine.IsInAbyssLobby() or RaidEngine.IsInActiveRun() or RaidEngine.IsInDungeonRun() or RaidEngine.IsInGuildIsland() then return false end
     if State.IsInRaid or State.IsMovingToRaidPad then return false end
     if ForgeEngine and type(ForgeEngine.IsBlockedFromNpcTravel) == "function" and ForgeEngine.IsBlockedFromNpcTravel() then
         return false
@@ -18673,8 +18754,27 @@ function RaidEngine.CreateAndStartParty(mode, tier, activateNow, isAuto)
     end
 
     local function runPreRunHealthPotGate()
-        -- Stage 1 (Bag Maintenance: Sell Runes -> Depot Ores -> Sell Ores -> Sell Mob Loot) runs for ALL modes on World Islands (including Dungeons!)
-        RaidEngine.RunPreRunIslandMaintenance(false)
+        -- Stage 0 (Replica Sync): when on a World Island, wait for PlayerData.Inventory & Rune catalog before running Stage 1 so Auto-Sell Runes/Ores NEVER skips on tick 1 after teleport!
+        if not RaidEngine.IsInGuildIsland() and not RaidEngine.IsInAbyssLobby() and not RaidEngine.IsInActiveRun() then
+            ResolvePlayerData()
+            local pdPre = State.PlayerData and State.PlayerData.Data
+            if type(pdPre) ~= "table" or type(pdPre.Inventory) ~= "table" then
+                return "wait", "Syncing PlayerData before Pre-Run Prep..."
+            end
+            if Config.AutoSellRunes and State.RuneEngine and not State.RuneEngine.RunesModuleLoaded then
+                if type(State.RuneEngine.BuildRuneSellCatalog) == "function" then
+                    pcall(State.RuneEngine.BuildRuneSellCatalog)
+                end
+                if not State.RuneEngine.RunesModuleLoaded then
+                    return "wait", "Loading Rune Catalog for Auto-Sell..."
+                end
+            end
+            -- Stage 1 (Bag Maintenance: Sell Runes -> Depot Ores -> Sell Ores -> Sell Mob Loot) runs for ALL modes on World Islands (Guild Boss, Abyss, Tower, Asura, Dungeons!)
+            RaidEngine.RunPreRunIslandMaintenance(false)
+            if Config.AutoSellRunes and (RaidEngine._PreRunRuneFails or 0) > 0 and (RaidEngine._PreRunRuneFails or 0) < 3 then
+                return "wait", "Pre-Run Prep: Retrying Auto-Sell Runes..."
+            end
+        end
         -- Stage 2 (Health -> Damage Potion restock) runs for Raids / Bosses / Tower / Abyss / Guild Boss
         local s1, m1 = runPreRunCombatPotRestock("health")
         if s1 ~= "ok" then return s1, m1 end
@@ -18866,8 +18966,24 @@ function RaidEngine.CreateAndStartParty(mode, tier, activateNow, isAuto)
     end
 
     if mode == "Abyss" and not RaidEngine.IsInAbyssLobby() then
-        -- Stage 1 (Bag Maintenance: Sell Runes -> Depot Ores -> Sell Ores -> Mob Loot) + Stage 2 (Damage Potions) on Main Island BEFORE entering Abyss Lobby!
+        -- Stage 0 (Replica Sync) + Stage 1 (Auto-Sell Runes -> Depot Ores -> Auto-Sell Ores -> Mob Loot) + Stage 2 (Damage Potions) BEFORE entering Abyss Lobby!
+        ResolvePlayerData()
+        local pdAb = State.PlayerData and State.PlayerData.Data
+        if type(pdAb) ~= "table" or type(pdAb.Inventory) ~= "table" then
+            return false, "Syncing PlayerData before Abyss..."
+        end
+        if Config.AutoSellRunes and State.RuneEngine and not State.RuneEngine.RunesModuleLoaded then
+            if type(State.RuneEngine.BuildRuneSellCatalog) == "function" then
+                pcall(State.RuneEngine.BuildRuneSellCatalog)
+            end
+            if not State.RuneEngine.RunesModuleLoaded then
+                return false, "Loading Rune Catalog before Abyss..."
+            end
+        end
         RaidEngine.RunPreRunIslandMaintenance(false)
+        if Config.AutoSellRunes and (RaidEngine._PreRunRuneFails or 0) > 0 and (RaidEngine._PreRunRuneFails or 0) < 3 then
+            return false, "Pre-Run Prep: Retrying Auto-Sell Runes..."
+        end
         if Config.CombatAutoBuyDamagePots then
             local dmgState, dmgMsg = runPreRunCombatPotRestock("damage")
             if dmgState == "wait" or dmgState == "stop" then
@@ -19101,6 +19217,7 @@ function RaidEngine.CreateAndStartParty(mode, tier, activateNow, isAuto)
                     if #fChk.missingNames > 0 then
                         table.insert(statusParts, "not in server: " .. table.concat(fChk.missingNames, ", "))
                     end
+                    RaidEngine.PartyLaunchHoldUntil = 0
                     return false, string.format("Waiting Friends (%d/%d | %s)", #fChk.inPartyNames, fChk.totalConfigured, table.concat(statusParts, "; "))
                 end
             else
@@ -19551,6 +19668,56 @@ do
                         if RaidEngine.RaidShopNeedsIsland and Config.AutoRaidShopReturnFromTower and Config.AutoExecOnTeleport and Remotes.RaidGoToIsland then
                             needIslandRestock = true
                             restockSummary = "Raid Shop Free Refreshes Capped (2/2)"
+                        end
+                    end
+                end
+                -- Post-Run Auto-Sell Runes & Ores inside Tower Of Hell (works identically in standalone ToH & Multi-Activity AFK!):
+                -- 1) With Sell Anywhere pass: sells unkept runes & matching ores instantly in-place between Tower retries (0 island trips!)
+                -- 2) Without Sell Anywhere pass: if Stash is FULL and Auto-Sell/Depot is enabled, returns to Island to clean bag & re-enter!
+                if (isTowerEnd or inTowerPlace) and (not isDungeonEnd) and (not isRerollRestart) then
+                    local hasSellPassNow = ForgeEngine and type(ForgeEngine.HasSellAnywherePass) == "function" and ForgeEngine.HasSellAnywherePass()
+                    if hasSellPassNow then
+                        if Config.AutoSellRunes and State.RuneEngine and type(State.RuneEngine.SellUnkeptRunes) == "function" then
+                            pcall(State.RuneEngine.SellUnkeptRunes, true, false, true)
+                        end
+                        if Config.AutoSellMenuEnabled and State.AutoSellEngine and type(State.AutoSellEngine.BuildSellPlan) == "function" and ForgeEngine and type(ForgeEngine.SellMiscBasket) == "function" then
+                            local bagOkPost = true
+                            if Config.AutoSellOnlyWhenBagFull and type(ForgeEngine.GetStashCapacityStatus) == "function" then
+                                local _, _, isFullP = ForgeEngine.GetStashCapacityStatus()
+                                bagOkPost = (isFullP == true)
+                            end
+                            if bagOkPost then
+                                local sPlanP = State.AutoSellEngine.BuildSellPlan()
+                                if sPlanP and next(sPlanP.basket) ~= nil then
+                                    local okSP = pcall(ForgeEngine.SellMiscBasket, sPlanP.basket)
+                                    if okSP and State.AutoSellEngine.TotalOresSold then
+                                        State.AutoSellEngine.TotalOresSold = State.AutoSellEngine.TotalOresSold + (sPlanP.oreUnits or 0)
+                                    end
+                                end
+                            end
+                        end
+                    elseif (not needIslandRestock) and Config.AutoExecOnTeleport and Remotes.RaidGoToIsland
+                        and (Config.AutoSellRunes or Config.AutoSellMenuEnabled or Config.AutoDepotOres or Config.AutoSellMobLootWhenFull)
+                        and ForgeEngine and type(ForgeEngine.GetStashCapacityStatus) == "function" then
+                        local _, _, bagFullNow = ForgeEngine.GetStashCapacityStatus()
+                        if bagFullNow then
+                            local hasSellableBagWork = Config.AutoSellMobLootWhenFull == true
+                            if not hasSellableBagWork and Config.AutoSellRunes and State.RuneEngine and type(State.RuneEngine.BuildSellRuneBasket) == "function" then
+                                local _, rCnt = State.RuneEngine.BuildSellRuneBasket()
+                                hasSellableBagWork = ((rCnt or 0) > 0)
+                            end
+                            if not hasSellableBagWork and Config.AutoSellMenuEnabled and State.AutoSellEngine and type(State.AutoSellEngine.BuildSellPlan) == "function" then
+                                local sPl = State.AutoSellEngine.BuildSellPlan()
+                                hasSellableBagWork = (sPl ~= nil and next(sPl.basket) ~= nil)
+                            end
+                            if not hasSellableBagWork and Config.AutoDepotOres and State.VaultEngine and type(State.VaultEngine.BuildDepotPlan) == "function" then
+                                local vPl = State.VaultEngine.BuildDepotPlan()
+                                hasSellableBagWork = (vPl ~= nil and #(vPl.orders or {}) > 0)
+                            end
+                            if hasSellableBagWork then
+                                needIslandRestock = true
+                                restockSummary = "Bag Full (Auto-Sell Runes/Ores)"
+                            end
                         end
                     end
                 end
@@ -25491,6 +25658,20 @@ function RaidEngine.StepMultiActivityOrchestrator()
             return
         end
 
+        if (not inAbyssRun) and (not inAbyssLobby) and game.PlaceId ~= 74414241680540 then
+            -- If Multi-World Ticket Farm hopped us to World 2/3 when Abyss opened, clean bag & return to World 4 (Crimson Sakura Isles) first!
+            if (now - (RaidEngine.LastMultiActSwitchAt or 0)) >= 6.0 then
+                RaidEngine.LastMultiActSwitchAt = now
+                pcall(RaidEngine.RunPreRunIslandMaintenance, false)
+                RaidEngine.Notify("Multi-Activity AFK", "Abyss opened (12h) -> Returning to Crimson Sakura Isles!", 3.5)
+                RaidEngine.FlushAndQueueTeleport()
+                if Remotes.TeleportToIsland then
+                    pcall(function() Remotes.TeleportToIsland:InvokeServer("Crimson Sakura Isles") end)
+                end
+            end
+            return
+        end
+
         Config.RaidAutoCreateStart = true
         RaidEngine.SyncMultiActToggles(true, false, "Abyss")
         return
@@ -25550,50 +25731,24 @@ function RaidEngine.StepMultiActivityOrchestrator()
             end
             return
         end
+        if (not inDungeon) and game.PlaceId ~= 74414241680540 and game.PlaceId ~= 131884594917121 then
+            if (now - (RaidEngine.LastMultiActSwitchAt or 0)) >= 6.0 then
+                RaidEngine.LastMultiActSwitchAt = now
+                pcall(RaidEngine.RunPreRunIslandMaintenance, false)
+                RaidEngine.Notify("Multi-Activity AFK", "Dungeons require Island 3+ -> Traveling to Crimson Sakura Isles!", 3.5)
+                RaidEngine.FlushAndQueueTeleport()
+                if Remotes.TeleportToIsland then
+                    pcall(function() Remotes.TeleportToIsland:InvokeServer("Crimson Sakura Isles") end)
+                end
+            end
+            return
+        end
         Config.DungeonAutoEnterLobby = true
         RaidEngine.SyncMultiActToggles(false, true)
         return
     end
 
-    -- Main Farm == "Tower Of Hell" (with optional Asura / Multi-World Ticket Farm when Raid Tickets hit 0)
-    local tfMode = tostring(Config.MultiActTicketFarmMode or "Disabled")
-    if tfMode == "Multi-World Ticket Farm" then
-        Config.MultiActSavedTicketMode = ""
-        if Config.AutoAsuraToTower then
-            Config.AutoAsuraToTower = false
-            if RaidEngine.AsuraTowerToggle and RaidEngine.AsuraTowerToggle.SetValue then
-                pcall(function() RaidEngine.AsuraTowerToggle:SetValue(false, true) end)
-            end
-        end
-        if not Config.MultiWorldTicketFarm then
-            Config.MultiWorldTicketFarm = true
-            if RaidEngine.MultiWorldToggle and RaidEngine.MultiWorldToggle.SetValue then
-                pcall(function() RaidEngine.MultiWorldToggle:SetValue(true, true) end)
-            end
-        end
-        if Config.AutoTeleportIsland then
-            Config.AutoTeleportIsland = false
-            if TeleportEngine and TeleportEngine.AutoTeleportToggle and TeleportEngine.AutoTeleportToggle.SetValue then
-                pcall(function() TeleportEngine.AutoTeleportToggle:SetValue(false, true) end)
-            end
-        end
-    elseif tfMode == "Asura (Local World)" then
-        Config.MultiActSavedTicketMode = ""
-        if Config.MultiWorldTicketFarm then
-            Config.MultiWorldTicketFarm = false
-            if RaidEngine.MultiWorldToggle and RaidEngine.MultiWorldToggle.SetValue then
-                pcall(function() RaidEngine.MultiWorldToggle:SetValue(false, true) end)
-            end
-        end
-        if not Config.AutoAsuraToTower then
-            Config.AutoAsuraToTower = true
-            if RaidEngine.AsuraTowerToggle and RaidEngine.AsuraTowerToggle.SetValue then
-                pcall(function() RaidEngine.AsuraTowerToggle:SetValue(true, true) end)
-            end
-        end
-    else
-        RaidEngine.RestoreTicketFarmForMultiAct()
-    end
+    -- Main Farm == "Tower Of Hell" (exit Abyss/Dungeon FIRST before enabling ticket-farm flags!)
     if inAbyssRun then
         RaidEngine.PendingAbyssLeave = true
         RaidEngine.SyncMultiActToggles(true, false, "Abyss")
@@ -25639,6 +25794,57 @@ function RaidEngine.StepMultiActivityOrchestrator()
         end
         return
     end
+
+    local tfMode = tostring(Config.MultiActTicketFarmMode or "Disabled")
+    if tfMode == "Multi-World Ticket Farm" then
+        Config.MultiActSavedTicketMode = ""
+        if Config.AutoAsuraToTower then
+            Config.AutoAsuraToTower = false
+            if RaidEngine.AsuraTowerToggle and RaidEngine.AsuraTowerToggle.SetValue then
+                pcall(function() RaidEngine.AsuraTowerToggle:SetValue(false, true) end)
+            end
+        end
+        if not Config.MultiWorldTicketFarm then
+            Config.MultiWorldTicketFarm = true
+            if RaidEngine.MultiWorldToggle and RaidEngine.MultiWorldToggle.SetValue then
+                pcall(function() RaidEngine.MultiWorldToggle:SetValue(true, true) end)
+            end
+        end
+        if Config.AutoTeleportIsland then
+            Config.AutoTeleportIsland = false
+            if TeleportEngine and TeleportEngine.AutoTeleportToggle and TeleportEngine.AutoTeleportToggle.SetValue then
+                pcall(function() TeleportEngine.AutoTeleportToggle:SetValue(false, true) end)
+            end
+        end
+    elseif tfMode == "Asura (Local World)" then
+        Config.MultiActSavedTicketMode = ""
+        if Config.MultiWorldTicketFarm then
+            Config.MultiWorldTicketFarm = false
+            if RaidEngine.MultiWorldToggle and RaidEngine.MultiWorldToggle.SetValue then
+                pcall(function() RaidEngine.MultiWorldToggle:SetValue(false, true) end)
+            end
+        end
+        if not Config.AutoAsuraToTower then
+            Config.AutoAsuraToTower = true
+            if RaidEngine.AsuraTowerToggle and RaidEngine.AsuraTowerToggle.SetValue then
+                pcall(function() RaidEngine.AsuraTowerToggle:SetValue(true, true) end)
+            end
+        end
+    else
+        RaidEngine.RestoreTicketFarmForMultiAct()
+    end
+    if (not inTowerRun) and (not inBossArena) and tfMode ~= "Multi-World Ticket Farm" and game.PlaceId ~= 74414241680540 then
+        if (now - (RaidEngine.LastMultiActSwitchAt or 0)) >= 6.0 then
+            RaidEngine.LastMultiActSwitchAt = now
+            pcall(RaidEngine.RunPreRunIslandMaintenance, false)
+            RaidEngine.Notify("Multi-Activity AFK", "Tower Of Hell / Asura is on Island 4 -> Traveling to Crimson Sakura Isles!", 3.5)
+            RaidEngine.FlushAndQueueTeleport()
+            if Remotes.TeleportToIsland then
+                pcall(function() Remotes.TeleportToIsland:InvokeServer("Crimson Sakura Isles") end)
+            end
+        end
+        return
+    end
     Config.RaidAutoCreateStart = true
     if tfMode == "Multi-World Ticket Farm" or tfMode == "Asura (Local World)" then
         -- Let ResolveEffectiveMode() / MultiWorld planner choose Asura/World Bosses when tickets == 0 and Tower Of Hell when tickets >= 1!
@@ -25649,14 +25855,21 @@ function RaidEngine.StepMultiActivityOrchestrator()
     end
 end
 
--- Background Multi-Activity Scheduler Loop (runs every 1.5s; updates live countdowns even when disabled)
+-- Background Multi-Activity Scheduler Loop (waits for ModulesReady, single-flight guarded to prevent re-entrancy/GC pressure)
 task.spawn(function()
+    while ScriptRunning and _G.__TheForge_RunEpoch == MY_RUN_EPOCH and not State.ModulesReady do
+        task.wait(0.25)
+    end
     while ScriptRunning and _G.__TheForge_RunEpoch == MY_RUN_EPOCH do
-        local okMa, errMa = pcall(RaidEngine.StepMultiActivityOrchestrator)
-        if not okMa then
-            warn("[The Forge Multi-Activity Orchestrator]:", errMa)
+        if not RaidEngine._SteppingMultiAct then
+            RaidEngine._SteppingMultiAct = true
+            local okMa, errMa = pcall(RaidEngine.StepMultiActivityOrchestrator)
+            RaidEngine._SteppingMultiAct = false
+            if not okMa then
+                warn("[The Forge Multi-Activity Orchestrator]:", errMa)
+            end
         end
-        task.wait(1.5)
+        task.wait(Config.MultiActEnabled and 1.5 or 2.5)
     end
 end)
 
