@@ -619,9 +619,17 @@ local Config = {
     AutoRaidShopBuyRecipes = false, -- Automatically buys unowned Gloomwarden Armor Recipes (250 Gold Shards each)
     AutoRaidShopReturnFromTower = false, -- If inside Tower of Hell when refreshes cap and remote requires Island 4, returns to Island 4 to spend them
 
+    -- Tower of Hell Co-op Friend Party (Wait / Auto-Invite / Guest Auto-Accept)
+    TowerFriendWaitEnabled = false, -- Host mode: waits for listed friend(s) to join your Tower Of Hell party before starting
+    TowerFriendNames = "", -- Comma-separated Roblox Username(s) or DisplayName(s) of friends to invite & wait for
+    TowerFriendAutoInvite = true, -- Automatically sends PartyService invites to listed friends present in your server
+    TowerFriendAutoAccept = false, -- Guest mode: automatically accepts PartyService invites from listed friend(s) (or anyone if blank) & waits for leader
+    TowerFriendWaitTimeoutSec = 0, -- Optional max seconds to wait for friends before starting solo (0 = wait forever)
+
     -- Multi-Activity AFK Farm Integration (Priority: 1. Guild Boss [6h] -> 2. Abyss [12h] -> 3. Main Farm [Tower Of Hell or Dungeons])
     MultiActEnabled = false, -- Master toggle for unified Multi-Activity AFK Farm Orchestrator
     MultiActMainFarm = "Tower Of Hell", -- Primary AFK farm: "Tower Of Hell" | "Dungeons" (mutually exclusive)
+    MultiActTicketFarmMode = "Disabled", -- When Main Farm is Tower Of Hell and Raid Tickets run out: "Disabled" | "Asura (Local World)" | "Multi-World Ticket Farm"
     MultiActEnableGuildBoss = true, -- Priority 1: monitors 6-hour Guild Boss schedule, teleports early, waits for summon & fights
     MultiActGuildPreSpawnMin = 3.0, -- Minutes before scheduled Guild Boss spawn to pause current farm & travel to Guild Island (0-15)
     MultiActGuildWaitTimeoutMin = 15, -- Max minutes to wait after scheduled Guild Boss reset if no Officer/Leader summons (0 = wait indefinitely)
@@ -1680,6 +1688,9 @@ local function ResolveRemotes()
     Remotes.PartyActivate = getRemote("PartyService", "RF", "Activate")
     Remotes.PartySetTier = getRemote("PartyService", "RF", "SetTier")
     Remotes.PartyLeave = getRemote("PartyService", "RF", "Leave")
+    Remotes.PartyInvite = getRemote("PartyService", "RF", "Invite")
+    Remotes.PartyRespondInvite = getRemote("PartyService", "RF", "RespondInvite")
+    Remotes.PartyInviteSent = getRemote("PartyService", "RE", "InviteSent")
     Remotes.RaidRetry = getRemote("RaidService", "RF", "Retry")
     Remotes.RaidGoToIsland = getRemote("RaidService", "RF", "GoToIsland")
     Remotes.RaidRevive = getRemote("RaidService", "RF", "Revive")
@@ -2871,7 +2882,10 @@ function NavEngine.PreventRaidVoidFall()
     if (RaidEngine and RaidEngine.SkyAnchorCF ~= nil) or (State.PotionEngine and State.PotionEngine.DrinkSkyAnchorCF ~= nil) then
         return false
     end
-    local isIntentionalUnder = NavEngine.IsUnderCombatMode(Config.MobFarmPositionMode)
+    local isIntentionalUnder = (
+            NavEngine.IsUnderCombatMode(Config.MobFarmPositionMode)
+            or (CombatEngine and CombatEngine.UnderDodgeActive == true)
+        )
         and (Config.AutoMobFarm or Config.AutoRaid or Config.AutoDungeon)
         and CombatEngine and CombatEngine.ActiveStanceCF ~= nil and CombatEngine.HoverLockActive == true
     if isIntentionalUnder then return false end
@@ -3317,6 +3331,23 @@ function NavEngine.GetBossSkillRetreatCFrame(mob, safeDist, mode)
 
     local finalPos = Vector3.new(bestXZ.X, stanceY, bestXZ.Z)
     return NavEngine.SafeLookAt(finalPos, Vector3.new(mobPos.X + 0.05, finalPos.Y, mobPos.Z), State.HRP and State.HRP.CFrame)
+end
+
+-- Computes an Under-Floor dodge CFrame beneath Spirit Golem during Crystal Barrage (75 stud/s shards) & Crystal Beam:
+-- Solid floor geometry sits directly between Spirit Golem and HRP while staying well above FallenPartsDestroyHeight.
+function NavEngine.GetSpiritGolemUnderDodgeCFrame(mob)
+    local mHRP = mob and (mob:FindFirstChild("HumanoidRootPart") or mob:FindFirstChildWhichIsA("BasePart"))
+    if not mHRP then return nil end
+    local mobPos = mHRP.Position
+    local floorHit = NavEngine.RaycastSolidFloor(Vector3.new(mobPos.X, mobPos.Y + 2.5, mobPos.Z), Vector3.new(0, -24, 0))
+    local underY = (floorHit and floorHit.Position) and (floorHit.Position.Y - 12.5) or (mobPos.Y - 14.0)
+    local voidMinY = (workspace.FallenPartsDestroyHeight or -500) + 45.0
+    if underY < voidMinY then
+        underY = voidMinY
+    end
+    local dodgePos = Vector3.new(mobPos.X, underY, mobPos.Z)
+    dodgePos = NavEngine.ClampPosToBossArena(dodgePos, true)
+    return NavEngine.SafeLookAt(dodgePos, Vector3.new(mobPos.X + 0.05, mobPos.Y, mobPos.Z), State.HRP and State.HRP.CFrame)
 end
 
 -- Disables local collision on all rocks in workspace.Rocks so boulders/rocks never wedge the player
@@ -4566,6 +4597,9 @@ pcall(function()
     CombatEngine.BossSkillAnims["rbxassetid://124430298288598"] = { skill = "Phase 2 Morph", is360 = true, holdAttacks = true }
     CombatEngine.BossSkillAnims["rbxassetid://117416566570631"] = { skill = "Phase 2 Morph", is360 = true, holdAttacks = true }
     CombatEngine.BossSkillAnims["rbxassetid://127221731192577"] = { skill = "Phase 2 Morph", is360 = true, holdAttacks = true }
+    -- Spirit Golem Skills (Crystal Barrage & Crystal Beam — dodged under-floor so floor blocks 75 stud/s shards & beam!)
+    CombatEngine.BossSkillAnims["rbxassetid://127578037493894"] = { skill = "Spirit Golem Skill 1", is360 = true, holdAttacks = false, underDodge = true }
+    CombatEngine.BossSkillAnims["rbxassetid://118001246368743"] = { skill = "Spirit Golem Skill 2", is360 = true, holdAttacks = false, underDodge = true }
     -- Eclipse Temple Dungeon Bosses (Sun Boss Aurel, Moon Boss Selun, Eclipse Sovereign)
     CombatEngine.BossSkillAnims["rbxassetid://92087790327590"] = { skill = "Sandshield", is360 = true, holdAttacks = true }
     CombatEngine.BossSkillAnims["rbxassetid://96071488123827"] = { skill = "Shield Throw", is360 = false, holdAttacks = false }
@@ -4583,7 +4617,8 @@ pcall(function()
         AsuraBuddha = { skill = "Buddha's Killer", dur = 4.0, is360 = true, holdAttacks = true },
         AsuraProphecyVision = { skill = "Prophecy Vision", dur = 2.6, is360 = true, holdAttacks = true },
         AsuraMorph = { skill = "Phase 2 Morph", dur = 4.2, is360 = true, holdAttacks = true },
-        SpiritGolemCrystalBarrage = { skill = "Crystal Barrage", dur = 3.0, is360 = true, holdAttacks = false },
+        SpiritGolemCrystalBarrage = { skill = "Crystal Barrage", dur = 3.2, is360 = true, holdAttacks = false, underDodge = true },
+        SpiritGolemCrystalBeam = { skill = "Crystal Beam", dur = 4.2, is360 = true, holdAttacks = false, underDodge = true },
         -- Eclipse Temple Boss Effects
         Excalibur = { skill = "Excalibur", dur = 4.2, is360 = true, holdAttacks = false },
         Sunwalk = { skill = "Sunwalk", dur = 2.6, is360 = true, holdAttacks = false },
@@ -4631,15 +4666,26 @@ function CombatEngine.IsAsuraBoss(mob)
     return mob ~= nil and tostring(mob.Name):find("Asura", 1, true) ~= nil
 end
 
+function CombatEngine.IsSpiritGolem(mob)
+    return mob ~= nil and tostring(mob.Name):lower():find("spirit golem", 1, true) ~= nil
+end
+
 -- Detects if a target boss/mob is currently executing a known multi-hit/AoE skill (Animation + EffectService signal)
 function CombatEngine.GetActiveBossSkill(mob, includeAll)
     if not mob or not mob.Parent then return nil end
     local only360 = (not includeAll) and (Config.EvadeBossSkills360Only ~= false)
     local now = os.clock()
+    local isSG = CombatEngine.IsSpiritGolem(mob)
     local tracked = CombatEngine.ActiveBossSkills[mob]
     if tracked and now < (tracked.untilTime or 0) then
         if not only360 or tracked.is360 then
-            return { active = true, skill = tracked.skill, is360 = tracked.is360 == true, holdAttacks = tracked.holdAttacks == true }
+            return {
+                active = true,
+                skill = tracked.skill,
+                is360 = tracked.is360 == true,
+                holdAttacks = tracked.holdAttacks == true,
+                underDodge = (tracked.underDodge == true) or isSG,
+            }
         end
     elseif tracked and now >= (tracked.untilTime or 0) then
         CombatEngine.ActiveBossSkills[mob] = nil
@@ -4651,7 +4697,13 @@ function CombatEngine.GetActiveBossSkill(mob, includeAll)
                 local aId = tr.Animation and tr.Animation.AnimationId
                 local meta = aId and CombatEngine.BossSkillAnims[aId]
                 if meta and (not only360 or meta.is360) and tr.IsPlaying and (tr.Length <= 0 or tr.TimePosition < (tr.Length - 0.12)) then
-                    return { active = true, skill = meta.skill, is360 = meta.is360 == true, holdAttacks = meta.holdAttacks == true }
+                    return {
+                        active = true,
+                        skill = meta.skill,
+                        is360 = meta.is360 == true,
+                        holdAttacks = meta.holdAttacks == true,
+                        underDodge = (meta.underDodge == true) or isSG,
+                    }
                 end
             end
         end
@@ -4985,6 +5037,7 @@ do
                         untilTime = newUntil,
                         is360 = meta.is360 == true,
                         holdAttacks = meta.holdAttacks == true,
+                        underDodge = meta.underDodge == true,
                     }
                 end
             end
@@ -5119,6 +5172,21 @@ function CombatEngine.TriggerParry(attacker, isUnparryable)
 
     -- Handle Unparryable (Red flash / Bomber imminent blast): evade out of hitbox smoothly (Anti-TP safe, no large single-frame snaps)
     if isUnparryable and Config.AutoDodgeUnparryable then
+        if attacker and CombatEngine.IsSpiritGolem(attacker)
+            and not (RaidEngine and type(RaidEngine.IsGuildNaturalWalkActive) == "function" and RaidEngine.IsGuildNaturalWalkActive())
+            and not (RaidEngine and type(RaidEngine.IsInDungeonRun) == "function" and RaidEngine.IsInDungeonRun()) then
+            -- Spirit Golem red/unparryable skills (Crystal Barrage / Beam) have huge range: flag under-floor dodge immediately instead of futile ground sidestepping!
+            local nowSg = os.clock()
+            local prevSg = CombatEngine.ActiveBossSkills[attacker]
+            CombatEngine.ActiveBossSkills[attacker] = {
+                skill = (prevSg and prevSg.skill) or "Spirit Golem Unparryable",
+                untilTime = math.max((prevSg and prevSg.untilTime) or 0, nowSg + 1.85),
+                is360 = true,
+                holdAttacks = false,
+                underDodge = true,
+            }
+            return true
+        end
         if aHrp then
             local away = Vector3.new(State.HRP.Position.X - aHrp.Position.X, 0, State.HRP.Position.Z - aHrp.Position.Z)
             local stepDir = (away.Magnitude > 0.1) and away.Unit or -State.HRP.CFrame.LookVector
@@ -14314,14 +14382,20 @@ end
 
 function CombatEngine.ClearStanceLock()
     local wasHover = CombatEngine.HoverLockActive == true or CombatEngine.ActiveStanceCF ~= nil
+    local wasUnderDodge = CombatEngine.UnderDodgeActive == true
+    CombatEngine.UnderDodgeActive = false
+    CombatEngine.UnderDodgeUntil = 0
     CombatEngine.ActiveStanceCF = nil
     CombatEngine.ActiveStanceMob = nil
     CombatEngine.LastStanceWritePos = nil
     CombatEngine.SetHoverStance(false)
-    -- Critical Under-Map / RaidLevels void guard: if releasing hover stance while beneath a floor, surface IMMEDIATELY before gravity drops HRP into the void!
-    if wasHover and State.HRP and State.Humanoid and State.Humanoid.Health > 0
-        and (NavEngine.IsUnderCombatMode(Config.MobFarmPositionMode) or workspace:FindFirstChild("RaidLevels") ~= nil) then
+    -- Critical Under-Map / Spirit Golem Under-Dodge / RaidLevels void guard: if releasing hover stance while beneath a floor, surface IMMEDIATELY before gravity drops HRP into the void!
+    if (wasHover or wasUnderDodge) and State.HRP and State.Humanoid and State.Humanoid.Health > 0
+        and (wasUnderDodge or NavEngine.IsUnderCombatMode(Config.MobFarmPositionMode) or workspace:FindFirstChild("RaidLevels") ~= nil) then
         pcall(NavEngine.SurfaceIfUnderground, 120)
+        if wasUnderDodge then
+            pcall(NavEngine.RestoreCharacterPhysics)
+        end
     end
 end
 
@@ -14464,9 +14538,17 @@ do
             CombatEngine.ClearStanceLock()
             return
         end
-        if NavEngine.IsBehindCombatMode(Config.MobFarmPositionMode) or (not Config.AutoMobFarm and not Config.AutoRaid and not Config.AutoDungeon and not State.InAutoDefense) then
+        if (NavEngine.IsBehindCombatMode(Config.MobFarmPositionMode) and not CombatEngine.UnderDodgeActive)
+            or (not Config.AutoMobFarm and not Config.AutoRaid and not Config.AutoDungeon and not State.InAutoDefense) then
             CombatEngine.ClearStanceLock()
             return
+        end
+        if CombatEngine.UnderDodgeActive and State.Character then
+            for _, pt in ipairs(State.Character:GetDescendants()) do
+                if pt:IsA("BasePart") and pt.CanCollide then
+                    pt.CanCollide = false
+                end
+            end
         end
         if CombatEngine.IsYieldingToHigherPriority() then
             CombatEngine.ClearStanceLock()
@@ -14734,19 +14816,32 @@ function CombatEngine.EngageTargetMob(mob, opts)
     end
 
     -- Evade Asura / Boss multi-hit skill moves (Barrage/Quadruple Slash, Decimate, Worldsplitter, Buddha, ProphecyVision)
+    -- Spirit Golem skills (Crystal Barrage / Crystal Beam) duck cleanly UNDER the floor so solid floor geometry blocks 75 stud/s shards & beam!
     local bossSkill = (Config.EvadeBossSkills ~= false) and CombatEngine.GetActiveBossSkill(mob) or nil
     if bossSkill then
         CombatEngine.ActiveSkillName = bossSkill.skill
+        local guildNatural = RaidEngine and type(RaidEngine.IsGuildNaturalWalkActive) == "function" and RaidEngine.IsGuildNaturalWalkActive()
+        local useUnderDodge = ((bossSkill.underDodge == true) or CombatEngine.IsSpiritGolem(mob))
+            and not inDungeonCombat and not guildNatural
         local safeDist = math.clamp(tonumber(Config.BossSkillSafeDistance) or 50.0, 22, 95)
         local curPos = State.HRP.Position
         local mPos = mHRP.Position
         local horizDistFromBoss = Vector3.new(curPos.X - mPos.X, 0, curPos.Z - mPos.Z).Magnitude
-        local retreatCF = NavEngine.GetBossSkillRetreatCFrame(mob, safeDist, posMode)
+        local retreatCF = useUnderDodge
+            and NavEngine.GetSpiritGolemUnderDodgeCFrame(mob)
+            or NavEngine.GetBossSkillRetreatCFrame(mob, safeDist, posMode)
 
         if retreatCF then
-            if usesAnchorStance then
+            if useUnderDodge or usesAnchorStance then
+                if useUnderDodge then
+                    CombatEngine.UnderDodgeActive = true
+                    CombatEngine.UnderDodgeUntil = os.clock() + 0.75
+                end
                 CombatEngine.SetHoverStance(true)
-                if horizDistFromBoss < (safeDist - 4.0) then
+                local needSlide = useUnderDodge
+                    and ((curPos - retreatCF.Position).Magnitude > 2.4)
+                    or (horizDistFromBoss < (safeDist - 4.0))
+                if needSlide then
                     local evadeSpeed = safeCombatSpeed
                     local stepStart = os.clock()
                     local prevWritePos = curPos
@@ -14758,6 +14853,11 @@ function CombatEngine.EngageTargetMob(mob, opts)
                         if not State.HRP or State.HRP ~= startHrp or not State.Humanoid or State.Humanoid.Health <= 0 or not mob.Parent or hum.Health <= 0 then break end
                         if not Config.AutoMobFarm and not Config.AutoRaid and not Config.AutoDungeon and not State.InAutoDefense then break end
                         if CombatEngine.IsYieldingToHigherPriority() then break end
+                        if useUnderDodge and State.Character then
+                            for _, pt in ipairs(State.Character:GetDescendants()) do
+                                if pt:IsA("BasePart") and pt.CanCollide then pt.CanCollide = false end
+                            end
+                        end
                         local pNow = State.HRP.Position
                         if (pNow - prevWritePos).Magnitude > 7.5 then
                             CombatEngine.ClearStanceLock()
@@ -14794,8 +14894,8 @@ function CombatEngine.EngageTargetMob(mob, opts)
                     end
                 else
                     CombatEngine.SetHoverStance(true)
-                    CombatEngine.ActiveStanceCF = CFrame.new(curPos) * retreatCF.Rotation
-                    CombatEngine.LastStanceWritePos = curPos
+                    CombatEngine.ActiveStanceCF = useUnderDodge and retreatCF or (CFrame.new(curPos) * retreatCF.Rotation)
+                    CombatEngine.LastStanceWritePos = CombatEngine.ActiveStanceCF.Position
                     State.HRP.CFrame = CombatEngine.ActiveStanceCF
                     State.HRP.AssemblyLinearVelocity = Vector3.zero
                     State.HRP.AssemblyAngularVelocity = Vector3.zero
@@ -14822,6 +14922,10 @@ function CombatEngine.EngageTargetMob(mob, opts)
         return true, 0.06
     else
         CombatEngine.ActiveSkillName = nil
+        if CombatEngine.UnderDodgeActive then
+            -- Spirit Golem skill finished -> cleanly resurface back onto the solid room floor!
+            CombatEngine.ClearStanceLock()
+        end
     end
 
     -- AFK Backup Kill Switch & Distance Override (activates if target takes 0 damage for timeout)
@@ -16006,11 +16110,14 @@ function RaidEngine.EvaluateMultiActivityPlan(forceRefresh)
         }
     end
 
+    local tfMode = tostring(Config.MultiActTicketFarmMode or "Disabled")
+    local tfSuffix = (tfMode == "Multi-World Ticket Farm") and " (+ Multi-World Tickets)"
+        or ((tfMode == "Asura (Local World)") and " (+ Asura Tickets)" or "")
     return {
         action = "TOWER_OF_HELL",
         priority = 3,
         label = "Tower Of Hell",
-        reason = "Main Farm: Tower Of Hell",
+        reason = "Main Farm: Tower Of Hell" .. tfSuffix,
         gb = gb,
         ab = ab,
         mainFarm = mainFarm,
@@ -17038,26 +17145,196 @@ function RaidEngine.IsBusyForShop()
 end
 
 function RaidEngine.GetPartyState()
-    local info = { inParty = false, isOwner = false, partyType = nil, tier = nil }
+    local info = { inParty = false, isOwner = false, partyType = nil, tier = nil, memberIds = {}, memberCount = 0 }
     pcall(function()
         runAsGameThread(function()
             local Knit = safeRequire(ReplicatedStorage.Shared.Packages.Knit)
             local PC = SafeGetController("PartyController", Knit)
             local cur = PC and PC.CurrentParty
-            if cur then
+            local data = cur and cur.Replica and cur.Replica.Data
+            if cur and (not cur.Locked) and (not data or data.Active ~= false) then
                 info.inParty = true
                 info.partyType = cur.Type
                 info.tier = cur.Tier
-                local data = cur.Replica and cur.Replica.Data
                 if data then
                     info.isOwner = (data.Owner == LocalPlayer) or (data.Owner == LocalPlayer.UserId)
                     info.partyType = info.partyType or data.Type
                     info.tier = info.tier or data.Tier
+                    local function addMemberId(raw)
+                        if typeof(raw) == "Instance" and raw:IsA("Player") then
+                            info.memberIds[raw.UserId] = true
+                        else
+                            local uid = tonumber(raw)
+                            if uid and uid > 0 then
+                                info.memberIds[uid] = true
+                            end
+                        end
+                    end
+                    if data.Owner then addMemberId(data.Owner) end
+                    local rawList = (type(data.Players) == "table" and data.Players)
+                        or (type(data.Members) == "table" and data.Members)
+                    if type(rawList) == "table" then
+                        for k, v in pairs(rawList) do
+                            local kNum = tonumber(k)
+                            if kNum and kNum > 100000 then
+                                addMemberId(kNum)
+                            elseif typeof(v) == "Instance" and v:IsA("Player") then
+                                addMemberId(v)
+                            elseif type(v) == "number" and v > 100000 then
+                                addMemberId(v)
+                            elseif type(v) == "table" then
+                                addMemberId(v.UserId or v.Player or v[1])
+                            elseif kNum then
+                                addMemberId(kNum)
+                            end
+                        end
+                    end
                 end
+                -- Also merge UIController.Party:GetMemberIds() when available for guaranteed parity with party UI
+                pcall(function()
+                    local UIC = SafeGetController("UIController", Knit)
+                    local pMod = UIC and UIC.Modules and UIC.Modules.Party
+                    if pMod and type(pMod.GetMemberIds) == "function" then
+                        local ids = pMod:GetMemberIds()
+                        if type(ids) == "table" then
+                            for _, entry in ipairs(ids) do
+                                local uid = type(entry) == "table" and tonumber(entry[1]) or tonumber(entry)
+                                if uid and uid > 0 then
+                                    info.memberIds[uid] = true
+                                end
+                            end
+                        end
+                    end
+                end)
+                local cnt = 0
+                for _ in pairs(info.memberIds) do cnt = cnt + 1 end
+                info.memberCount = cnt
             end
         end, 1.5)
     end)
     return info
+end
+
+function RaidEngine.ParseTowerFriendNames()
+    local raw = tostring(Config.TowerFriendNames or "")
+    local list = {}
+    local seen = {}
+    for token in string.gmatch(raw, "[^,;\r\n]+") do
+        local clean = token:match("^%s*(.-)%s*$")
+        if clean and clean ~= "" then
+            local low = clean:lower()
+            if not seen[low] then
+                seen[low] = true
+                table.insert(list, { raw = clean, lower = low })
+            end
+        end
+    end
+    return list
+end
+
+function RaidEngine.FindPlayerByFriendQuery(queryLower)
+    if not queryLower or queryLower == "" then return nil end
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer then
+            if plr.Name:lower() == queryLower or plr.DisplayName:lower() == queryLower or tostring(plr.UserId) == queryLower then
+                return plr
+            end
+        end
+    end
+    return nil
+end
+
+function RaidEngine.CheckTowerFriendsInParty(pState)
+    local names = RaidEngine.ParseTowerFriendNames()
+    local memberIds = (pState and pState.memberIds) or {}
+    local inPartyNames = {}
+    local foundNotInParty = {}
+    local missingNames = {}
+    for _, item in ipairs(names) do
+        local plr = RaidEngine.FindPlayerByFriendQuery(item.lower)
+        if plr then
+            if memberIds[plr.UserId] == true then
+                table.insert(inPartyNames, plr.Name)
+            else
+                table.insert(foundNotInParty, plr)
+            end
+        else
+            table.insert(missingNames, item.raw)
+        end
+    end
+    local ready = (#names == 0) or (#foundNotInParty == 0 and #missingNames == 0)
+    return {
+        ready = ready,
+        totalConfigured = #names,
+        inPartyNames = inPartyNames,
+        foundNotInParty = foundNotInParty,
+        missingNames = missingNames,
+    }
+end
+
+function RaidEngine.InviteMissingTowerFriends(fChk, force)
+    if not fChk or not fChk.foundNotInParty or #fChk.foundNotInParty == 0 or not Remotes.PartyInvite then
+        return 0
+    end
+    RaidEngine.LastFriendInviteAt = RaidEngine.LastFriendInviteAt or {}
+    local now = os.clock()
+    local sent = 0
+    for _, plr in ipairs(fChk.foundNotInParty) do
+        if plr and plr.Parent == Players then
+            local lastAt = RaidEngine.LastFriendInviteAt[plr.UserId] or 0
+            -- Matches Shared.Party.INVITE_EXPIRATION_TIME (15s) cleanly without spamming invites
+            if force or (now - lastAt) >= 16.0 then
+                RaidEngine.LastFriendInviteAt[plr.UserId] = now
+                local okInv, resInv = pcall(function() return Remotes.PartyInvite:InvokeServer(plr) end)
+                if okInv and resInv ~= false then
+                    sent = sent + 1
+                end
+            end
+        end
+    end
+    return sent
+end
+
+function RaidEngine.UpdateTowerFriendStatusUI(fChk, pState)
+    if not RaidEngine.TowerFriendStatusLabel then return end
+    pcall(function()
+        local names = RaidEngine.ParseTowerFriendNames()
+        if not Config.TowerFriendWaitEnabled and not Config.TowerFriendAutoAccept then
+            RaidEngine.TowerFriendStatusLabel:SetTitle("Tower Friend Co-op: Off")
+            RaidEngine.TowerFriendStatusLabel:SetDesc(#names > 0
+                and ("Saved friends: " .. tostring(Config.TowerFriendNames))
+                or "Enter friend Username(s) and enable Wait for Friends (Host) or Auto-Accept (Guest)")
+            return
+        end
+        pState = pState or RaidEngine.GetPartyState()
+        fChk = fChk or RaidEngine.CheckTowerFriendsInParty(pState)
+        if Config.TowerFriendAutoAccept and not Config.TowerFriendWaitEnabled then
+            local guestTxt = (pState.inParty and pState.isOwner == false)
+                and "In Friend's Party (Waiting for Leader)"
+                or "Listening for Friend Party Invite..."
+            RaidEngine.TowerFriendStatusLabel:SetTitle("Guest Mode: " .. guestTxt)
+            RaidEngine.TowerFriendStatusLabel:SetDesc(#names > 0
+                and ("Accepting invites from: " .. tostring(Config.TowerFriendNames))
+                or "Accepting invites from any player")
+            return
+        end
+        if fChk.totalConfigured == 0 then
+            RaidEngine.TowerFriendStatusLabel:SetTitle("Host Mode: No Friend Names Entered")
+            RaidEngine.TowerFriendStatusLabel:SetDesc("Type friend Username(s) below (comma-separated) to invite & wait before starting")
+            return
+        end
+        local stateStr = fChk.ready and "ALL IN PARTY — READY!" or string.format("Waiting (%d/%d in party)", #fChk.inPartyNames, fChk.totalConfigured)
+        local details = {}
+        if #fChk.inPartyNames > 0 then table.insert(details, "In Party: " .. table.concat(fChk.inPartyNames, ", ")) end
+        if #fChk.foundNotInParty > 0 then
+            local pend = {}
+            for _, p in ipairs(fChk.foundNotInParty) do table.insert(pend, p.Name) end
+            table.insert(details, "In Server (Inviting): " .. table.concat(pend, ", "))
+        end
+        if #fChk.missingNames > 0 then table.insert(details, "Not in Server: " .. table.concat(fChk.missingNames, ", ")) end
+        RaidEngine.TowerFriendStatusLabel:SetTitle("Host Mode: " .. stateStr)
+        RaidEngine.TowerFriendStatusLabel:SetDesc(table.concat(details, " | "))
+    end)
 end
 
 function RaidEngine.GetAbyssInfo()
@@ -18753,6 +19030,21 @@ function RaidEngine.CreateAndStartParty(mode, tier, activateNow, isAuto)
     if isAuto and not (Config.AutoRaid and Config.RaidAutoCreateStart) and not (isDungeonMode and Config.AutoDungeon) then return false, "Stopped" end
     RaidEngine.PartyLaunchHoldUntil = os.clock() + 12.0
 
+    -- Tower Of Hell Co-op Guest Mode: if we joined a friend's party (not owner), wait cleanly for the leader to start!
+    if mode == "Tower Of Hell" and (Config.TowerFriendAutoAccept or Config.TowerFriendWaitEnabled) then
+        if pState.inParty and pState.isOwner == false then
+            RaidEngine.UpdateTowerFriendStatusUI(nil, pState)
+            return false, "In Friend's Party — waiting for leader to start..."
+        end
+        if (not pState.inParty) and Config.TowerFriendAutoAccept and not Config.TowerFriendWaitEnabled then
+            if padPos then
+                RaidEngine.MoveToPartySpot(padPos, padMaxDist, mode, isAuto)
+            end
+            RaidEngine.UpdateTowerFriendStatusUI(nil, pState)
+            return false, "Guest Mode — waiting for friend's party invite..."
+        end
+    end
+
     if not pState.inParty and Remotes.PartyCreate then
         pcall(function() return Remotes.PartyCreate:InvokeServer(mode) end)
         task.wait(0.35)
@@ -18781,6 +19073,41 @@ function RaidEngine.CreateAndStartParty(mode, tier, activateNow, isAuto)
     end
 
     if activateNow and pState.inParty and pState.isOwner ~= false and Remotes.PartyActivate then
+        -- Tower Of Hell Host Co-op Gate: verify all listed friends are in our party (and auto-invite any in the server) BEFORE activating!
+        if mode == "Tower Of Hell" and Config.TowerFriendWaitEnabled then
+            pState = RaidEngine.GetPartyState()
+            local fChk = RaidEngine.CheckTowerFriendsInParty(pState)
+            RaidEngine.UpdateTowerFriendStatusUI(fChk, pState)
+            if not fChk.ready then
+                RaidEngine.TowerFriendWaitSince = RaidEngine.TowerFriendWaitSince or os.clock()
+                local waitTimeout = math.max(0, tonumber(Config.TowerFriendWaitTimeoutSec) or 0)
+                local waitedSec = os.clock() - RaidEngine.TowerFriendWaitSince
+                if waitTimeout > 0 and waitedSec >= waitTimeout then
+                    RaidEngine.TowerFriendWaitSince = nil
+                    RaidEngine.Notify("Tower Friend Co-op", string.format("Wait timeout (%ds) reached — starting Tower Of Hell!", math.floor(waitTimeout)), 3.5)
+                else
+                    if Config.TowerFriendAutoInvite ~= false then
+                        local sentNow = RaidEngine.InviteMissingTowerFriends(fChk, false)
+                        if sentNow > 0 then
+                            RaidEngine.Notify("Tower Friend Co-op", string.format("Sent party invite to %d friend%s — waiting to join...", sentNow, sentNow == 1 and "" or "s"), 3.0)
+                        end
+                    end
+                    local statusParts = {}
+                    if #fChk.foundNotInParty > 0 then
+                        local pNames = {}
+                        for _, fp in ipairs(fChk.foundNotInParty) do table.insert(pNames, fp.Name) end
+                        table.insert(statusParts, "inviting " .. table.concat(pNames, ", "))
+                    end
+                    if #fChk.missingNames > 0 then
+                        table.insert(statusParts, "not in server: " .. table.concat(fChk.missingNames, ", "))
+                    end
+                    return false, string.format("Waiting Friends (%d/%d | %s)", #fChk.inPartyNames, fChk.totalConfigured, table.concat(statusParts, "; "))
+                end
+            else
+                RaidEngine.TowerFriendWaitSince = nil
+            end
+        end
+
         -- Re-confirm we are physically at the party spot right before Activate()
         RaidEngine.PartyLaunchHoldUntil = os.clock() + 12.0
         if padPos and not RaidEngine.MoveToPartySpot(padPos, padMaxDist, mode, isAuto) then
@@ -19444,6 +19771,38 @@ do
             task.delay(0.5, function()
                 if ScriptRunning and RaidEngine.IsInGuildIsland() then
                     pcall(RaidEngine.RefreshGuildBossState, true)
+                end
+            end)
+        end))
+    end
+    -- Auto-Accept PartyService Invites for Tower Of Hell Co-op Guest Mode (Tier 2 raw RE — never ClientComm.new)
+    if Remotes.PartyInviteSent and Remotes.PartyInviteSent:IsA("RemoteEvent") then
+        trackConn(Remotes.PartyInviteSent.OnClientEvent:Connect(function(inviter)
+            if not ScriptRunning or not Config.TowerFriendAutoAccept then return end
+            if typeof(inviter) ~= "Instance" or not inviter:IsA("Player") then return end
+            local allowed = RaidEngine.ParseTowerFriendNames()
+            if #allowed > 0 then
+                local matched = false
+                local iName = inviter.Name:lower()
+                local iDisp = inviter.DisplayName:lower()
+                local iUid = tostring(inviter.UserId)
+                for _, item in ipairs(allowed) do
+                    if item.lower == iName or item.lower == iDisp or item.lower == iUid then
+                        matched = true
+                        break
+                    end
+                end
+                if not matched then return end
+            end
+            task.spawn(function()
+                task.wait(0.35)
+                if not ScriptRunning or not Config.TowerFriendAutoAccept or not Remotes.PartyRespondInvite then return end
+                local okAcc, resAcc = pcall(function() return Remotes.PartyRespondInvite:InvokeServer(inviter, true) end)
+                if okAcc and resAcc ~= false then
+                    RaidEngine.Notify("Tower Friend Co-op", "Auto-accepted party invite from " .. inviter.Name .. "!", 3.5)
+                    task.delay(0.6, function()
+                        pcall(RaidEngine.UpdateTowerFriendStatusUI)
+                    end)
                 end
             end)
         end))
@@ -24870,9 +25229,15 @@ function RaidEngine.PauseTicketFarmForMultiAct()
     if Config.MultiWorldTicketFarm then
         Config.MultiActSavedTicketMode = "MultiWorld"
         Config.MultiWorldTicketFarm = false
+        if RaidEngine.MultiWorldToggle and RaidEngine.MultiWorldToggle.SetValue then
+            pcall(function() RaidEngine.MultiWorldToggle:SetValue(false, true) end)
+        end
     elseif Config.AutoAsuraToTower then
         Config.MultiActSavedTicketMode = "Asura"
         Config.AutoAsuraToTower = false
+        if RaidEngine.AsuraTowerToggle and RaidEngine.AsuraTowerToggle.SetValue then
+            pcall(function() RaidEngine.AsuraTowerToggle:SetValue(false, true) end)
+        end
     end
 end
 
@@ -24881,9 +25246,15 @@ function RaidEngine.RestoreTicketFarmForMultiAct()
     if saved == "MultiWorld" then
         Config.MultiWorldTicketFarm = true
         Config.MultiActSavedTicketMode = ""
+        if RaidEngine.MultiWorldToggle and RaidEngine.MultiWorldToggle.SetValue then
+            pcall(function() RaidEngine.MultiWorldToggle:SetValue(true, true) end)
+        end
     elseif saved == "Asura" then
         Config.AutoAsuraToTower = true
         Config.MultiActSavedTicketMode = ""
+        if RaidEngine.AsuraTowerToggle and RaidEngine.AsuraTowerToggle.SetValue then
+            pcall(function() RaidEngine.AsuraTowerToggle:SetValue(true, true) end)
+        end
     end
 end
 
@@ -25184,8 +25555,45 @@ function RaidEngine.StepMultiActivityOrchestrator()
         return
     end
 
-    -- Main Farm == "Tower Of Hell"
-    RaidEngine.RestoreTicketFarmForMultiAct()
+    -- Main Farm == "Tower Of Hell" (with optional Asura / Multi-World Ticket Farm when Raid Tickets hit 0)
+    local tfMode = tostring(Config.MultiActTicketFarmMode or "Disabled")
+    if tfMode == "Multi-World Ticket Farm" then
+        Config.MultiActSavedTicketMode = ""
+        if Config.AutoAsuraToTower then
+            Config.AutoAsuraToTower = false
+            if RaidEngine.AsuraTowerToggle and RaidEngine.AsuraTowerToggle.SetValue then
+                pcall(function() RaidEngine.AsuraTowerToggle:SetValue(false, true) end)
+            end
+        end
+        if not Config.MultiWorldTicketFarm then
+            Config.MultiWorldTicketFarm = true
+            if RaidEngine.MultiWorldToggle and RaidEngine.MultiWorldToggle.SetValue then
+                pcall(function() RaidEngine.MultiWorldToggle:SetValue(true, true) end)
+            end
+        end
+        if Config.AutoTeleportIsland then
+            Config.AutoTeleportIsland = false
+            if TeleportEngine and TeleportEngine.AutoTeleportToggle and TeleportEngine.AutoTeleportToggle.SetValue then
+                pcall(function() TeleportEngine.AutoTeleportToggle:SetValue(false, true) end)
+            end
+        end
+    elseif tfMode == "Asura (Local World)" then
+        Config.MultiActSavedTicketMode = ""
+        if Config.MultiWorldTicketFarm then
+            Config.MultiWorldTicketFarm = false
+            if RaidEngine.MultiWorldToggle and RaidEngine.MultiWorldToggle.SetValue then
+                pcall(function() RaidEngine.MultiWorldToggle:SetValue(false, true) end)
+            end
+        end
+        if not Config.AutoAsuraToTower then
+            Config.AutoAsuraToTower = true
+            if RaidEngine.AsuraTowerToggle and RaidEngine.AsuraTowerToggle.SetValue then
+                pcall(function() RaidEngine.AsuraTowerToggle:SetValue(true, true) end)
+            end
+        end
+    else
+        RaidEngine.RestoreTicketFarmForMultiAct()
+    end
     if inAbyssRun then
         RaidEngine.PendingAbyssLeave = true
         RaidEngine.SyncMultiActToggles(true, false, "Abyss")
@@ -25232,7 +25640,13 @@ function RaidEngine.StepMultiActivityOrchestrator()
         return
     end
     Config.RaidAutoCreateStart = true
-    RaidEngine.SyncMultiActToggles(true, false, "Tower Of Hell")
+    if tfMode == "Multi-World Ticket Farm" or tfMode == "Asura (Local World)" then
+        -- Let ResolveEffectiveMode() / MultiWorld planner choose Asura/World Bosses when tickets == 0 and Tower Of Hell when tickets >= 1!
+        local effTowerMode = (type(RaidEngine.ResolveEffectiveMode) == "function" and RaidEngine.ResolveEffectiveMode()) or "Tower Of Hell"
+        RaidEngine.SyncMultiActToggles(true, false, effTowerMode)
+    else
+        RaidEngine.SyncMultiActToggles(true, false, "Tower Of Hell")
+    end
 end
 
 -- Background Multi-Activity Scheduler Loop (runs every 1.5s; updates live countdowns even when disabled)
@@ -25824,7 +26238,7 @@ function MiscEngine.GetQueueTeleportFunc()
     return nil
 end
 
-MiscEngine.DefaultLoaderCode = 'https://raw.githubusercontent.com/juanjesusmcsalad/some-silly-pathfinding/refs/heads/main/re'
+MiscEngine.DefaultLoaderCode = 'loadstring(game:HttpGet("https://raw.githubusercontent.com/juanjesusmcsalad/some-silly-pathfinding/refs/heads/main/re"))()'
 
 function MiscEngine.ResolveAutoExecPayload()
     local innerCode = MiscEngine.DefaultLoaderCode
@@ -36091,7 +36505,7 @@ do
     end
 end
 
--- TAB 3: COMBAT (SubTabs: Auto Farm, Auto Parry, Skills & Mastery, Dungeons, Abyss, Raids & Bosses)
+-- TAB 3: COMBAT (SubTabs: Auto Farm, Auto Parry, Skills & Mastery, Dungeons, Abyss, Raids & Bosses, Multi-Activity)
 do
     local CombatTab = Window:Tab({ Title = "Combat", Icon = "shield" })
     local SubAutoFarm = (typeof(CombatTab.SubTab) == "function") and CombatTab:SubTab("Auto Farm", "swords") or CombatTab
@@ -36100,6 +36514,7 @@ do
     local SubDungeon = (typeof(CombatTab.SubTab) == "function") and CombatTab:SubTab("Dungeons", "flame") or CombatTab
     local SubAbyss = (typeof(CombatTab.SubTab) == "function") and CombatTab:SubTab("Abyss", "skull") or CombatTab
     local SubRaid = (typeof(CombatTab.SubTab) == "function") and CombatTab:SubTab("Raids & Bosses", "crown") or CombatTab
+    local SubMultiAct = (typeof(CombatTab.SubTab) == "function") and CombatTab:SubTab("Multi-Activity", "layers") or CombatTab
 
     -- ===================================================================
     -- SUB-TAB 1: AUTO FARM (Mob Automation & Stance Tuning)
@@ -37529,6 +37944,107 @@ do
         Title = "Combat Integration",
         Desc = "Uses your Auto Farm stance (Above / Behind / Under Map), Auto Parry, Auto Dodge, and Best Weapon settings automatically."
     })
+
+    -- ===================================================================
+    -- TOWER OF HELL: CO-OP FRIEND PARTY (WAIT / INVITE / AUTO-ACCEPT)
+    -- ===================================================================
+    local RaidFriendsLeft = SubRaid:Section({ Title = "Tower of Hell: Party with Friends", Side = "Left" })
+
+    RaidEngine.TowerFriendStatusLabel = RaidFriendsLeft:Label({
+        Title = "Tower Friend Co-op: Off",
+        Desc = "Wait for friend(s) to join your Tower Of Hell party & auto-invite them before starting"
+    })
+
+    RaidFriendsLeft:Toggle({
+        Title = "Wait for Friends Before Starting (Host)",
+        Desc = "Creates the Tower Of Hell party, invites listed friend(s), and waits until all of them are in the party before pressing Start",
+        Value = Config.TowerFriendWaitEnabled == true,
+        Callback = function(val)
+            Config.TowerFriendWaitEnabled = (val == true)
+            RaidEngine.TowerFriendWaitSince = nil
+            pcall(RaidEngine.UpdateTowerFriendStatusUI)
+        end
+    })
+
+    RaidFriendsLeft:Textbox({
+        Title = "Friend Username(s)",
+        Desc = "Comma-separated Roblox Username(s) or DisplayName(s) of friends to invite/wait for (or accept from in Guest Mode)",
+        Placeholder = "Friend1, Friend2",
+        Value = tostring(Config.TowerFriendNames or ""),
+        ClearText = false,
+        Callback = function(val)
+            Config.TowerFriendNames = tostring(val or ""):match("^%s*(.-)%s*$")
+            RaidEngine.TowerFriendWaitSince = nil
+            pcall(RaidEngine.UpdateTowerFriendStatusUI)
+        end
+    })
+
+    RaidFriendsLeft:Toggle({
+        Title = "Auto-Invite Listed Friends",
+        Desc = "Automatically sends PartyService invites (every 16s) to any listed friend in your server who isn't in your party yet",
+        Value = Config.TowerFriendAutoInvite ~= false,
+        Callback = function(val)
+            Config.TowerFriendAutoInvite = (val == true)
+            pcall(RaidEngine.UpdateTowerFriendStatusUI)
+        end
+    })
+
+    RaidFriendsLeft:Toggle({
+        Title = "Auto-Accept Friend Invites (Guest Mode)",
+        Desc = "Automatically accepts party invites from listed friend(s) (or anyone if blank) and waits for the party leader to start instead of making a solo party",
+        Value = Config.TowerFriendAutoAccept == true,
+        Callback = function(val)
+            Config.TowerFriendAutoAccept = (val == true)
+            pcall(RaidEngine.UpdateTowerFriendStatusUI)
+        end
+    })
+
+    RaidFriendsLeft:Slider({
+        Title = "Max Wait Timeout (Seconds, 0 = Forever)",
+        Desc = "Optional max seconds to wait for missing friends before starting anyway (0 = wait indefinitely until everyone joins)",
+        Min = 0,
+        Max = 300,
+        Rounding = 0,
+        Value = math.clamp(math.floor(tonumber(Config.TowerFriendWaitTimeoutSec) or 0), 0, 300),
+        Callback = function(val)
+            Config.TowerFriendWaitTimeoutSec = math.clamp(math.floor(tonumber(val) or 0), 0, 300)
+        end
+    })
+
+    RaidFriendsLeft:Button({
+        Title = "Check & Invite Friends Now",
+        Desc = "Immediately checks your current party membership and invites any listed friend currently in your server",
+        Callback = function()
+            task.spawn(function()
+                local pState = RaidEngine.GetPartyState()
+                local fChk = RaidEngine.CheckTowerFriendsInParty(pState)
+                RaidEngine.UpdateTowerFriendStatusUI(fChk, pState)
+                if fChk.totalConfigured == 0 then
+                    Notify("Tower Friend Co-op", "Enter at least one friend Username first.", 3.0)
+                    return
+                end
+                if fChk.ready then
+                    Notify("Tower Friend Co-op", string.format("All %d friend(s) are already in your party!", fChk.totalConfigured), 3.0)
+                    return
+                end
+                if not pState.inParty and Remotes.PartyCreate then
+                    pcall(function() return Remotes.PartyCreate:InvokeServer("Tower Of Hell") end)
+                    task.wait(0.35)
+                    pState = RaidEngine.GetPartyState()
+                    fChk = RaidEngine.CheckTowerFriendsInParty(pState)
+                end
+                local sent = RaidEngine.InviteMissingTowerFriends(fChk, true)
+                RaidEngine.UpdateTowerFriendStatusUI(fChk, pState)
+                Notify("Tower Friend Co-op", sent > 0
+                    and string.format("Invited %d friend(s)! (%d/%d in party)", sent, #fChk.inPartyNames, fChk.totalConfigured)
+                    or string.format("No invitable friends in server (%d/%d in party | missing: %s)", #fChk.inPartyNames, fChk.totalConfigured, table.concat(fChk.missingNames, ", ")), 3.5)
+            end)
+        end
+    })
+
+    task.defer(function()
+        pcall(RaidEngine.UpdateTowerFriendStatusUI)
+    end)
 
     -- ===================================================================
     -- TOWER OF HELL RAID SHOP (AUTO FREE REFRESH & AUTO BUY)
@@ -39005,68 +39521,119 @@ do
         end
     })
     pcall(RaidEngine.UpdateDungeonPeekStatusUI)
-end
 
--- TAB 4: MULTI-ACTIVITY AFK INTEGRATION (Unified Priority Orchestrator: Guild Boss [6h] -> Abyss [12h] -> Main Farm)
-do
-    local MultiActTab = Window:Tab({ Title = "Multi-Activity", Icon = "layers" })
-    local MultiLeft = MultiActTab:Section({ Title = "Orchestrator & Main Farm", Side = "Left" })
-    local MultiSchedLeft = MultiActTab:Section({ Title = "Priority Order & Actions", Side = "Left" })
-    local MultiGuildRight = MultiActTab:Section({ Title = "Priority 1: Guild Boss (6h Schedule)", Side = "Right" })
-    local MultiAbyssRight = MultiActTab:Section({ Title = "Priority 2: Abyss (12h Schedule)", Side = "Right" })
+    -- ===================================================================
+    -- SUB-TAB 7: MULTI-ACTIVITY AFK INTEGRATION (Priority: Guild Boss [6h] -> Abyss [12h] -> Main Farm)
+    -- ===================================================================
+    do
+        local MultiLeft = SubMultiAct:Section({ Title = "Orchestrator & Main Farm", Side = "Left" })
+        local MultiSchedLeft = SubMultiAct:Section({ Title = "Priority Order & Actions", Side = "Left" })
+        local MultiGuildRight = SubMultiAct:Section({ Title = "Priority 1: Guild Boss (6h Schedule)", Side = "Right" })
+        local MultiAbyssRight = SubMultiAct:Section({ Title = "Priority 2: Abyss (12h Schedule)", Side = "Right" })
 
-    RaidEngine.MultiActStatusLabel = MultiLeft:Label({
-        Title = "Multi-Activity AFK: Disabled",
-        Desc = "Monitors 6h Guild Boss & 12h Abyss schedules and manages your Main Farm automatically"
-    })
+        RaidEngine.MultiActStatusLabel = MultiLeft:Label({
+            Title = "Multi-Activity AFK: Disabled",
+            Desc = "Monitors 6h Guild Boss & 12h Abyss schedules and manages your Main Farm automatically"
+        })
 
-    RaidEngine.MultiActToggle = MultiLeft:Toggle({
-        Title = "Enable Multi-Activity AFK Farm",
-        Desc = "Automatically switches between Guild Boss (P1), Abyss (P2), and your Main Farm (P3) across teleports without manual intervention",
-        Value = Config.MultiActEnabled,
-        IgnoreConfig = true,
-        Callback = function(val)
-            Config.MultiActEnabled = (val == true)
-            if val then
-                RaidEngine.LastMultiActSwitchAt = 0
+        RaidEngine.MultiActToggle = MultiLeft:Toggle({
+            Title = "Enable Multi-Activity AFK Farm",
+            Desc = "Automatically switches between Guild Boss (P1), Abyss (P2), and your Main Farm (P3) across teleports without manual intervention",
+            Value = Config.MultiActEnabled,
+            IgnoreConfig = true,
+            Callback = function(val)
+                Config.MultiActEnabled = (val == true)
+                if val then
+                    RaidEngine.LastMultiActSwitchAt = 0
+                    if ConfigManager and type(ConfigManager.Save) == "function" then pcall(ConfigManager.Save) end
+                    task.spawn(function()
+                        pcall(RaidEngine.StepMultiActivityOrchestrator)
+                    end)
+                    Notify("Multi-Activity AFK", "Enabled! Priority: Guild Boss (6h) -> Abyss (12h) -> " .. tostring(Config.MultiActMainFarm or "Tower Of Hell"), 3.5)
+                else
+                    RaidEngine.MultiActGuildArrivedAt = nil
+                    RaidEngine.MultiActGuildPostResetAt = nil
+                    -- Cleanly pause orchestrated AutoRaid/AutoDungeon/TicketFarm so disabling Multi-Activity leaves everything idle
+                    if Config.MultiActTicketFarmMode and Config.MultiActTicketFarmMode ~= "Disabled" then
+                        if Config.AutoAsuraToTower then
+                            Config.AutoAsuraToTower = false
+                            if RaidEngine.AsuraTowerToggle and RaidEngine.AsuraTowerToggle.SetValue then
+                                pcall(function() RaidEngine.AsuraTowerToggle:SetValue(false, true) end)
+                            end
+                        end
+                        if Config.MultiWorldTicketFarm then
+                            Config.MultiWorldTicketFarm = false
+                            if RaidEngine.MultiWorldToggle and RaidEngine.MultiWorldToggle.SetValue then
+                                pcall(function() RaidEngine.MultiWorldToggle:SetValue(false, true) end)
+                            end
+                        end
+                    end
+                    if RaidEngine.NormalizeMode(Config.RaidMode) == "Guild Boss" and Config.AutoRaid then
+                        RaidEngine.SyncMultiActToggles(false, false, Config.MultiActMainFarm == "Dungeons" and "Eclipse Temple" or "Tower Of Hell")
+                    end
+                    if ConfigManager and type(ConfigManager.Save) == "function" then pcall(ConfigManager.Save) end
+                    RaidEngine.UpdateMultiActivityStatusUI()
+                end
+            end
+        })
+
+        MultiLeft:Dropdown({
+            Title = "Primary Main Farm (Priority 3)",
+            Desc = "Select either Tower Of Hell or Dungeons as your primary AFK farm (mutually exclusive — never runs both simultaneously)",
+            List = { "Tower Of Hell", "Dungeons" },
+            Value = (Config.MultiActMainFarm == "Dungeons") and "Dungeons" or "Tower Of Hell",
+            IgnoreConfig = true,
+            Callback = function(val)
+                local chosen = (val == "Dungeons") and "Dungeons" or "Tower Of Hell"
+                Config.MultiActMainFarm = chosen
                 if ConfigManager and type(ConfigManager.Save) == "function" then pcall(ConfigManager.Save) end
-                task.spawn(function()
-                    pcall(RaidEngine.StepMultiActivityOrchestrator)
-                end)
-                Notify("Multi-Activity AFK", "Enabled! Priority: Guild Boss (6h) -> Abyss (12h) -> " .. tostring(Config.MultiActMainFarm or "Tower Of Hell"), 3.5)
-            else
-                RaidEngine.MultiActGuildArrivedAt = nil
-                RaidEngine.MultiActGuildPostResetAt = nil
-                -- Cleanly pause orchestrated AutoRaid/AutoDungeon so disabling Multi-Activity never leaves RaidMode="Guild Boss" looping!
-                if RaidEngine.NormalizeMode(Config.RaidMode) == "Guild Boss" and Config.AutoRaid then
-                    RaidEngine.SyncMultiActToggles(false, false, Config.MultiActMainFarm == "Dungeons" and "Eclipse Temple" or "Tower Of Hell")
+                if Config.MultiActEnabled then
+                    RaidEngine.LastMultiActSwitchAt = 0
+                    task.spawn(function()
+                        pcall(RaidEngine.StepMultiActivityOrchestrator)
+                    end)
+                else
+                    RaidEngine.UpdateMultiActivityStatusUI()
+                end
+            end
+        })
+
+        MultiLeft:Dropdown({
+            Title = "When Out of Tickets (Tower Of Hell)",
+            Desc = "If Main Farm is Tower Of Hell and Raid Tickets hit 0, auto-farms Asura or runs Multi-World Ticket Farm up to Target Tickets (configured in Combat -> Raids & Bosses), while still yielding to Guild Boss (6h) & Abyss (12h)",
+            List = { "Disabled", "Asura (Local World)", "Multi-World Ticket Farm" },
+            Value = tostring(Config.MultiActTicketFarmMode or "Disabled"),
+            IgnoreConfig = true,
+            Callback = function(val)
+                local chosen = tostring(val or "Disabled")
+                if chosen ~= "Asura (Local World)" and chosen ~= "Multi-World Ticket Farm" then
+                    chosen = "Disabled"
+                end
+                Config.MultiActTicketFarmMode = chosen
+                if chosen == "Disabled" then
+                    Config.MultiActSavedTicketMode = ""
+                    if Config.MultiActEnabled then
+                        Config.AutoAsuraToTower = false
+                        Config.MultiWorldTicketFarm = false
+                        if RaidEngine.AsuraTowerToggle and RaidEngine.AsuraTowerToggle.SetValue then
+                            pcall(function() RaidEngine.AsuraTowerToggle:SetValue(false, true) end)
+                        end
+                        if RaidEngine.MultiWorldToggle and RaidEngine.MultiWorldToggle.SetValue then
+                            pcall(function() RaidEngine.MultiWorldToggle:SetValue(false, true) end)
+                        end
+                    end
                 end
                 if ConfigManager and type(ConfigManager.Save) == "function" then pcall(ConfigManager.Save) end
-                RaidEngine.UpdateMultiActivityStatusUI()
+                if Config.MultiActEnabled then
+                    RaidEngine.LastMultiActSwitchAt = 0
+                    task.spawn(function()
+                        pcall(RaidEngine.StepMultiActivityOrchestrator)
+                    end)
+                else
+                    RaidEngine.UpdateMultiActivityStatusUI()
+                end
             end
-        end
-    })
-
-    MultiLeft:Dropdown({
-        Title = "Primary Main Farm (Priority 3)",
-        Desc = "Select either Tower Of Hell or Dungeons as your primary AFK farm (mutually exclusive — never runs both simultaneously)",
-        List = { "Tower Of Hell", "Dungeons" },
-        Value = (Config.MultiActMainFarm == "Dungeons") and "Dungeons" or "Tower Of Hell",
-        IgnoreConfig = true,
-        Callback = function(val)
-            local chosen = (val == "Dungeons") and "Dungeons" or "Tower Of Hell"
-            Config.MultiActMainFarm = chosen
-            if ConfigManager and type(ConfigManager.Save) == "function" then pcall(ConfigManager.Save) end
-            if Config.MultiActEnabled then
-                RaidEngine.LastMultiActSwitchAt = 0
-                task.spawn(function()
-                    pcall(RaidEngine.StepMultiActivityOrchestrator)
-                end)
-            else
-                RaidEngine.UpdateMultiActivityStatusUI()
-            end
-        end
-    })
+        })
 
     MultiSchedLeft:Label({
         Title = "Strict Activity Priority",
@@ -39210,9 +39777,10 @@ do
     task.defer(function()
         pcall(RaidEngine.UpdateMultiActivityStatusUI)
     end)
+    end
 end
 
--- TAB 5: SELLING (SubTabs: Ores & Armor, Runes & Loot, Potions & Shop)
+-- TAB 4: SELLING (SubTabs: Ores & Armor, Runes & Loot, Potions & Shop)
 do
     local SellingTab = Window:Tab({ Title = "Selling", Icon = "coins" })
     local SubSellOres = (typeof(SellingTab.SubTab) == "function") and SellingTab:SubTab("Ores & Armor", "coins") or SellingTab
@@ -41184,6 +41752,8 @@ _G.__TheForge_Cleanup = function()
     if CombatEngine.AsuraSurfaceUntil then
         table.clear(CombatEngine.AsuraSurfaceUntil)
     end
+    CombatEngine.UnderDodgeActive = false
+    CombatEngine.UnderDodgeUntil = 0
     if QuestEngine then
         QuestEngine.StopAll()
         QuestEngine.IsRunning = false
@@ -41218,6 +41788,10 @@ _G.__TheForge_Cleanup = function()
     RaidEngine.GuildBossDefeatedAt = nil
     RaidEngine.LastActivatedMode = nil
     RaidEngine.BossActivateFails = 0
+    RaidEngine.TowerFriendWaitSince = nil
+    if RaidEngine.LastFriendInviteAt then
+        table.clear(RaidEngine.LastFriendInviteAt)
+    end
     if RaidEngine.BossCooldownUntil then
         table.clear(RaidEngine.BossCooldownUntil)
     end
