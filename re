@@ -2988,7 +2988,172 @@ function NavEngine.PreventRaidVoidFall()
 end
 
 -- Natural grounded walking via PathfindingService + Humanoid:MoveTo (used on Guild Island so movement looks 100% legit on foot with zero tweening/hovering/noclip)
-function NavEngine.WalkNaturallyTo(targetPos, stopDist, maxSec, abortFn)
+NavEngine.WalkId = 0
+NavEngine.GuildPath = nil
+
+function NavEngine.StopNaturalWalk()
+    NavEngine.WalkId = (NavEngine.WalkId or 0) + 1
+    NavEngine.GuildPath = nil
+    if State.Humanoid then
+        if State.HRP then
+            pcall(function() State.Humanoid:MoveTo(State.HRP.Position) end)
+        end
+        pcall(function() State.Humanoid:Move(Vector3.zero, false) end)
+    end
+end
+
+function NavEngine.ProjectPointToGround(pos)
+    if not pos then return nil end
+    if type(NavEngine.RaycastSolidFloor) == "function" then
+        local hit = NavEngine.RaycastSolidFloor(pos + Vector3.new(0, 14, 0), Vector3.new(0, -65, 0))
+        if hit and hit.Position then
+            return Vector3.new(pos.X, hit.Position.Y + 2.5, pos.Z)
+        end
+    end
+    return pos
+end
+
+function NavEngine.ComputeGroundedPath(startPos, targetPos, targetModel)
+    if not startPos or not targetPos then return nil end
+    local PFS = game:GetService("PathfindingService")
+    local gStart = NavEngine.ProjectPointToGround(startPos) or startPos
+    local gGoal = NavEngine.ProjectPointToGround(targetPos) or targetPos
+    local agentParams = {
+        AgentRadius = 2.4,
+        AgentHeight = 5.5,
+        AgentCanJump = true,
+        AgentCanClimb = true,
+        WaypointSpacing = 5,
+    }
+
+    local function tryGoal(dest)
+        local okP, path = pcall(function()
+            local p = PFS:CreatePath(agentParams)
+            p:ComputeAsync(gStart, dest)
+            return p
+        end)
+        if okP and path and path.Status == Enum.PathStatus.Success then
+            local wps = path:GetWaypoints()
+            if wps and #wps >= 2 then
+                return wps
+            end
+        end
+        return nil
+    end
+
+    -- 1. Try direct floor-projected goal first (skip direct center if giant boss model covers center NavMesh)
+    local directWps = tryGoal(gGoal)
+    if directWps then return directWps end
+
+    -- 2. Giant boss / obstacle fallback: sample grounded ring points around target sorted closest to player
+    local cands = {}
+    local radii = targetModel and { 8.5, 13.5, 19.0 } or { 6.0, 11.0, 16.0 }
+    for _, r in ipairs(radii) do
+        for k = 0, 7 do
+            local ang = k * (math.pi / 4)
+            local raw = Vector3.new(gGoal.X + math.cos(ang) * r, gGoal.Y, gGoal.Z + math.sin(ang) * r)
+            local gp = NavEngine.ProjectPointToGround(raw) or raw
+            if math.abs(gp.Y - gGoal.Y) <= 18.0 then
+                local dToMe = Vector3.new(gp.X - gStart.X, 0, gp.Z - gStart.Z).Magnitude
+                table.insert(cands, { pos = gp, dist = dToMe })
+            end
+        end
+    end
+    table.sort(cands, function(a, b) return a.dist < b.dist end)
+    for idx = 1, math.min(#cands, 10) do
+        local wps = tryGoal(cands[idx].pos)
+        if wps then return wps end
+    end
+    return nil
+end
+
+-- Non-blocking persistent PathfindingService stepper for continuous Guild Boss combat walking
+function NavEngine.StepGuildPathTo(goalPos, stopDist, targetModel)
+    if not goalPos or not State.HRP or not State.Humanoid or State.Humanoid.Health <= 0 then return false end
+    stopDist = tonumber(stopDist) or 6.5
+    local myP = State.HRP.Position
+    local flatGoal = Vector3.new(goalPos.X - myP.X, 0, goalPos.Z - myP.Z).Magnitude
+    if flatGoal <= stopDist then
+        NavEngine.GuildPath = nil
+        pcall(function() State.Humanoid:MoveTo(myP) end)
+        pcall(function() State.Humanoid:Move(Vector3.zero, false) end)
+        return true
+    end
+
+    local now = os.clock()
+    local gp = NavEngine.GuildPath
+    local needReplan = (gp == nil)
+        or (not gp.waypoints)
+        or (gp.idx > #gp.waypoints)
+        or ((now - (gp.builtAt or 0)) >= 1.45)
+        or (gp.goalPos and Vector3.new(gp.goalPos.X - goalPos.X, 0, gp.goalPos.Z - goalPos.Z).Magnitude > 7.5)
+
+    -- Stuck detection while walking toward current waypoint
+    if gp and not needReplan then
+        if (now - (gp.lastProgAt or now)) >= 0.70 then
+            local moved = gp.lastPos and Vector3.new(myP.X - gp.lastPos.X, 0, myP.Z - gp.lastPos.Z).Magnitude or 99
+            gp.lastPos = myP
+            gp.lastProgAt = now
+            if moved < 1.1 then
+                gp.stallCount = (gp.stallCount or 0) + 1
+                pcall(function() State.Humanoid.Jump = true end)
+                if gp.stallCount >= 2 then
+                    needReplan = true
+                end
+            else
+                gp.stallCount = 0
+            end
+        end
+    end
+
+    if needReplan then
+        local wps = NavEngine.ComputeGroundedPath(myP, goalPos, targetModel)
+        if wps and #wps >= 2 then
+            gp = {
+                waypoints = wps,
+                idx = 2,
+                goalPos = goalPos,
+                builtAt = now,
+                lastPos = myP,
+                lastProgAt = now,
+                stallCount = 0,
+            }
+            NavEngine.GuildPath = gp
+        else
+            NavEngine.GuildPath = nil
+            local gFallback = NavEngine.ProjectPointToGround(goalPos) or goalPos
+            pcall(function() State.Humanoid:MoveTo(gFallback) end)
+            return false
+        end
+    end
+
+    -- Advance past any already-reached waypoints
+    while gp.idx <= #gp.waypoints do
+        local wp = gp.waypoints[gp.idx]
+        local dWp = Vector3.new(wp.Position.X - myP.X, 0, wp.Position.Z - myP.Z).Magnitude
+        if dWp <= 4.2 then
+            gp.idx = gp.idx + 1
+        else
+            break
+        end
+    end
+
+    if gp.idx > #gp.waypoints then
+        NavEngine.GuildPath = nil
+        local gFallback = NavEngine.ProjectPointToGround(goalPos) or goalPos
+        pcall(function() State.Humanoid:MoveTo(gFallback) end)
+        return false
+    end
+
+    local curWp = gp.waypoints[gp.idx]
+    if curWp.Action == Enum.PathWaypointAction.Jump then
+        pcall(function() State.Humanoid.Jump = true end)
+    end
+    pcall(function() State.Humanoid:MoveTo(curWp.Position) end)
+    return false
+end
+
+function NavEngine.WalkNaturallyTo(targetPos, stopDist, maxSec, abortFn, targetModel)
     if not targetPos or not State.HRP or not State.Humanoid or State.Humanoid.Health <= 0 then return false end
     stopDist = tonumber(stopDist) or 6.5
     maxSec = tonumber(maxSec) or 14.0
@@ -3003,83 +3168,119 @@ function NavEngine.WalkNaturallyTo(targetPos, stopDist, maxSec, abortFn)
     State.Humanoid.PlatformStand = false
     State.Humanoid.AutoRotate = true
 
+    NavEngine.WalkId = (NavEngine.WalkId or 0) + 1
+    local myWalkId = NavEngine.WalkId
+
     local function flatDist(a, b)
         return Vector3.new(a.X - b.X, 0, a.Z - b.Z).Magnitude
     end
+    local function cancelWalk()
+        if State.Humanoid then
+            if State.HRP then pcall(function() State.Humanoid:MoveTo(State.HRP.Position) end) end
+            pcall(function() State.Humanoid:Move(Vector3.zero, false) end)
+        end
+    end
+    local function shouldAbort()
+        if not ScriptRunning or NavEngine.WalkId ~= myWalkId then return true end
+        if not State.HRP or not State.Humanoid or State.Humanoid.Health <= 0 then return true end
+        if type(abortFn) == "function" and abortFn() then return true end
+        return false
+    end
+
     if flatDist(State.HRP.Position, targetPos) <= stopDist then
-        pcall(function() State.Humanoid:Move(Vector3.zero, false) end)
+        cancelWalk()
         return true
     end
 
     local startT = os.clock()
-    local PFS = game:GetService("PathfindingService")
-    local waypoints = nil
-    if flatDist(State.HRP.Position, targetPos) > 16.0 then
-        local okP, path = pcall(function()
-            local p = PFS:CreatePath({ AgentRadius = 2.5, AgentHeight = 5.5, AgentCanJump = true, WaypointSpacing = 6 })
-            p:ComputeAsync(State.HRP.Position, targetPos)
-            return p
-        end)
-        if okP and path and path.Status == Enum.PathStatus.Success then
-            waypoints = path:GetWaypoints()
-        end
-    end
-
-    if waypoints and #waypoints > 1 then
-        for idx = 2, #waypoints do
-            if not ScriptRunning or not State.HRP or not State.Humanoid or State.Humanoid.Health <= 0 then return false end
-            if (os.clock() - startT) >= maxSec then break end
-            if type(abortFn) == "function" and abortFn() then return false end
-            if flatDist(State.HRP.Position, targetPos) <= stopDist then
-                pcall(function() State.Humanoid:Move(Vector3.zero, false) end)
-                return true
-            end
-            local wp = waypoints[idx]
-            if wp.Action == Enum.PathWaypointAction.Jump then
-                pcall(function() State.Humanoid.Jump = true end)
-            end
-            pcall(function() State.Humanoid:MoveTo(wp.Position) end)
-            local wpStart = os.clock()
-            local lastMovePos = State.HRP.Position
-            local stuckAt = os.clock()
-            while ScriptRunning and State.HRP and State.Humanoid and State.Humanoid.Health > 0 and (os.clock() - wpStart) < 2.2 and (os.clock() - startT) < maxSec do
-                if type(abortFn) == "function" and abortFn() then return false end
-                if flatDist(State.HRP.Position, wp.Position) <= 4.5 or flatDist(State.HRP.Position, targetPos) <= stopDist then
-                    break
-                end
-                if (os.clock() - stuckAt) >= 0.75 then
-                    if flatDist(State.HRP.Position, lastMovePos) < 1.2 then
-                        pcall(function() State.Humanoid.Jump = true end)
-                    end
-                    lastMovePos = State.HRP.Position
-                    stuckAt = os.clock()
-                end
-                task.wait(0.08)
-            end
-        end
-    end
-
-    -- Direct grounded finish walk if still outside stopDist
-    local finStart = os.clock()
-    local lastPos = State.HRP.Position
-    local lastProg = os.clock()
-    while ScriptRunning and State.HRP and State.Humanoid and State.Humanoid.Health > 0 and (os.clock() - startT) < maxSec and (os.clock() - finStart) < 4.5 do
-        if type(abortFn) == "function" and abortFn() then return false end
+    local replanAttempts = 0
+    while not shouldAbort() and (os.clock() - startT) < maxSec do
         if flatDist(State.HRP.Position, targetPos) <= stopDist then
-            pcall(function() State.Humanoid:Move(Vector3.zero, false) end)
+            cancelWalk()
             return true
         end
-        pcall(function() State.Humanoid:MoveTo(targetPos) end)
-        if (os.clock() - lastProg) >= 0.85 then
-            if flatDist(State.HRP.Position, lastPos) < 1.0 then
-                pcall(function() State.Humanoid.Jump = true end)
-            end
-            lastPos = State.HRP.Position
-            lastProg = os.clock()
+        local waypoints = nil
+        if flatDist(State.HRP.Position, targetPos) > 7.5 then
+            waypoints = NavEngine.ComputeGroundedPath(State.HRP.Position, targetPos, targetModel)
         end
-        task.wait(0.10)
+        if waypoints and #waypoints > 1 then
+            local stalledOut = false
+            for idx = 2, #waypoints do
+                if shouldAbort() then cancelWalk(); return false end
+                if (os.clock() - startT) >= maxSec then break end
+                if flatDist(State.HRP.Position, targetPos) <= stopDist then
+                    cancelWalk()
+                    return true
+                end
+                local wp = waypoints[idx]
+                if wp.Action == Enum.PathWaypointAction.Jump then
+                    pcall(function() State.Humanoid.Jump = true end)
+                end
+                pcall(function() State.Humanoid:MoveTo(wp.Position) end)
+                local wpStart = os.clock()
+                local lastMovePos = State.HRP.Position
+                local stuckAt = os.clock()
+                local jumpsOnWp = 0
+                while not shouldAbort() and (os.clock() - wpStart) < 2.6 and (os.clock() - startT) < maxSec do
+                    if flatDist(State.HRP.Position, wp.Position) <= 4.2 or flatDist(State.HRP.Position, targetPos) <= stopDist then
+                        break
+                    end
+                    if (os.clock() - stuckAt) >= 0.65 then
+                        if flatDist(State.HRP.Position, lastMovePos) < 1.1 then
+                            pcall(function() State.Humanoid.Jump = true end)
+                            jumpsOnWp = jumpsOnWp + 1
+                            if jumpsOnWp >= 2 then
+                                stalledOut = true
+                                break
+                            end
+                        end
+                        lastMovePos = State.HRP.Position
+                        stuckAt = os.clock()
+                    end
+                    task.wait(0.08)
+                end
+                if stalledOut then break end
+            end
+            if not stalledOut then
+                if flatDist(State.HRP.Position, targetPos) <= stopDist then
+                    cancelWalk()
+                    return true
+                end
+            end
+            replanAttempts = replanAttempts + 1
+            if replanAttempts >= 4 then break end
+        else
+            -- Direct grounded finish walk when close or if NavMesh unavailable
+            local gDest = NavEngine.ProjectPointToGround(targetPos) or targetPos
+            local finStart = os.clock()
+            local lastPos = State.HRP.Position
+            local lastProg = os.clock()
+            while not shouldAbort() and (os.clock() - startT) < maxSec and (os.clock() - finStart) < 2.5 do
+                if flatDist(State.HRP.Position, targetPos) <= stopDist then
+                    cancelWalk()
+                    return true
+                end
+                pcall(function() State.Humanoid:MoveTo(gDest) end)
+                if (os.clock() - lastProg) >= 0.75 then
+                    if flatDist(State.HRP.Position, lastPos) < 1.0 then
+                        pcall(function() State.Humanoid.Jump = true end)
+                    end
+                    lastPos = State.HRP.Position
+                    lastProg = os.clock()
+                end
+                task.wait(0.10)
+            end
+            break
+        end
     end
-    return State.HRP ~= nil and flatDist(State.HRP.Position, targetPos) <= (stopDist + 3.0)
+
+    if shouldAbort() then
+        cancelWalk()
+        return false
+    end
+    local arrived = State.HRP ~= nil and flatDist(State.HRP.Position, targetPos) <= (stopDist + 3.0)
+    if arrived then cancelWalk() end
+    return arrived
 end
 
 -- Computes target CFrame for Auto Farm Mobs ("Behind Enemy (Legit)", "Above Enemy (AC Risk)", or "Under Map (AC Risk)")
@@ -4116,6 +4317,12 @@ end
 -- Waypoint shortcuts, Minimum Safe Y-Level protection, Anti-Wedging Noclip, and Stall Escape
 function NavEngine.GlideTo(targetCFrame, speed, forceComplete)
     if not State.HRP or not targetCFrame or not ScriptRunning or _G.__TheForge_RunEpoch ~= MY_RUN_EPOCH then return false end
+    -- Universal Guild Island Natural Walk guarantee: NEVER glide, tween, hover, or noclip on Guild Island!
+    if RaidEngine and type(RaidEngine.IsGuildNaturalWalkActive) == "function" and RaidEngine.IsGuildNaturalWalkActive() then
+        return NavEngine.WalkNaturallyTo(targetCFrame.Position, 6.5, 10.0, function()
+            return not Config.AutoRaid and not Config.AutoMobFarm and not Config.AutoMine and not State.IsBuyingPotions and not State.IsAutoSellingMenu and not State.IsSellingRunes
+        end)
+    end
     -- If a server Waypoint teleport is already in flight, wait cleanly for it to finish before planning a glide
     if TeleportEngine and type(TeleportEngine.WaitForWaypointSettlement) == "function"
         and type(TeleportEngine.IsWaypointWarpInFlight) == "function" and TeleportEngine.IsWaypointWarpInFlight() then
@@ -5280,8 +5487,14 @@ function CombatEngine.TriggerParry(attacker, isUnparryable)
                         end
                     end
                 end
-                local dodgeVel = (chosenDir * 32) + Vector3.new(0, 4, 0)
-                State.HRP.AssemblyLinearVelocity = dodgeVel
+                if RaidEngine and type(RaidEngine.IsGuildNaturalWalkActive) == "function" and RaidEngine.IsGuildNaturalWalkActive() then
+                    -- Guild Island Natural Walk: walk sideways/away on foot via Humanoid:MoveTo instead of launching velocity impulses!
+                    local walkDodgePos = State.HRP.Position + chosenDir * 14.0
+                    pcall(function() State.Humanoid:MoveTo(walkDodgePos) end)
+                else
+                    local dodgeVel = (chosenDir * 32) + Vector3.new(0, 4, 0)
+                    State.HRP.AssemblyLinearVelocity = dodgeVel
+                end
             elseif Config.AutoMobFarm or Config.AutoRaid or State.InAutoDefense then
                 local yLift = NavEngine.IsUnderCombatMode(Config.MobFarmPositionMode) and 0 or 2.0
                 local stepVec = (stepDir * 3.8) + Vector3.new(0, yLift, 0)
@@ -14781,8 +14994,12 @@ function CombatEngine.EngageTargetMob(mob, opts)
         CombatEngine.ClearStanceLock()
     end
 
-    -- Natural Walking & Grounded Combat on Guild Island: stay strictly on the ground, walk naturally via Humanoid:MoveTo / PathfindingService, never hover/tween/noclip!
+    -- Natural Walking & Grounded Combat on Guild Island: stay strictly on the ground, pathfind & walk naturally via PathfindingService + Humanoid:MoveTo, never hover/tween/noclip!
     if guildNaturalWalk then
+        if opts and opts.isRaid and not Config.AutoRaid then
+            NavEngine.StopNaturalWalk()
+            return false, loopDelay
+        end
         CombatEngine.ClearStanceLock()
         if State.HRP.Anchored then State.HRP.Anchored = false end
         if not NavEngine.IsGliding then pcall(NavEngine.RestoreCharacterPhysics) end
@@ -14791,36 +15008,41 @@ function CombatEngine.EngageTargetMob(mob, opts)
         local mH = mob:FindFirstChildOfClass("Humanoid")
         local mPart = mob:FindFirstChild("HumanoidRootPart") or mob:FindFirstChildWhichIsA("BasePart")
         if not mH or mH.Health <= 0 or not mPart then
+            NavEngine.StopNaturalWalk()
             return false, loopDelay
         end
         local myP = State.HRP.Position
         local mP = mPart.Position
         local flatVec = Vector3.new(mP.X - myP.X, 0, mP.Z - myP.Z)
         local flatD = flatVec.Magnitude
-        local desiredMelee = math.clamp(tonumber(Config.MobFarmDistance) or 5.5, 3.0, 9.0)
-        if flatD > 26.0 then
-            -- Walk naturally around obstacles toward the boss using PathfindingService
-            NavEngine.WalkNaturallyTo(mP, desiredMelee + 4.0, 2.2, function()
-                return not mob.Parent or not mH or mH.Health <= 0 or not Config.AutoRaid
-            end)
-        elseif flatD > (desiredMelee + 2.0) then
-            -- Walk straight behind/flanking the boss on foot
-            local behindOff = -mPart.CFrame.LookVector
-            local flatBack = Vector3.new(behindOff.X, 0, behindOff.Z)
-            local goalPos = (flatBack.Magnitude > 0.1)
-                and Vector3.new(mP.X + flatBack.Unit.X * desiredMelee, mP.Y, mP.Z + flatBack.Unit.Z * desiredMelee)
-                or mP
-            pcall(function() State.Humanoid:MoveTo(goalPos) end)
+        local desiredMelee = math.clamp(tonumber(Config.MobFarmDistance) or 6.5, 4.0, 10.5)
+        if os.clock() < (CombatEngine.DodgeUntil or 0) then
+            -- Let natural unparryable dodge walk finish without fighting MoveTo
+            return true, 0.08
+        end
+        if flatD > (desiredMelee + 2.0) then
+            -- Compute flanking target slightly behind boss when close, or boss floor position when far, and step via PathfindingService!
+            local goalPos = mP
+            if flatD <= 24.0 then
+                local behindOff = -mPart.CFrame.LookVector
+                local flatBack = Vector3.new(behindOff.X, 0, behindOff.Z)
+                if flatBack.Magnitude > 0.1 then
+                    goalPos = Vector3.new(mP.X + flatBack.Unit.X * desiredMelee, mP.Y, mP.Z + flatBack.Unit.Z * desiredMelee)
+                end
+            end
+            NavEngine.StepGuildPathTo(goalPos, desiredMelee + 1.2, mob)
         else
+            NavEngine.GuildPath = nil
+            pcall(function() State.Humanoid:MoveTo(myP) end)
             pcall(function() State.Humanoid:Move(Vector3.zero, false) end)
-            if not CombatEngine.IsBlockingOrParrying() and flatD > 0.25 then
+            if not CombatEngine.IsBlockingOrParrying() and flatD > 0.35 then
                 local lookAt = Vector3.new(mP.X, myP.Y, mP.Z)
                 State.HRP.CFrame = NavEngine.SafeLookAt(myP, lookAt, State.HRP.CFrame)
             end
         end
-        if flatD <= 14.5 then
+        if flatD <= 15.0 then
             CombatEngine.TrySwingWeapon(mPart)
-            return true, 0.05
+            return true, 0.06
         end
         return true, 0.08
     end
@@ -15781,10 +16003,22 @@ runIsolated(function()
             end
             if type(AD.Cards) == "table" then
                 RaidEngine.LiveCards = AD.Cards
+                local metaByName = {}
+                for mIdx, mEntry in pairs(RaidEngine.CardMeta) do
+                    if type(mIdx) == "number" and type(mEntry) == "table" and mEntry.name then
+                        metaByName[tostring(mEntry.name):lower():gsub("%s+", "")] = { idx = mIdx, entry = mEntry }
+                    end
+                end
                 for idx, c in pairs(AD.Cards) do
                     if type(c) == "table" and c.Id then
                         RaidEngine.LiveCardsById[c.Id] = c
-                        if type(idx) == "number" and RaidEngine.CardMeta[idx] then
+                        local cNameKey = tostring(c.Name or ""):lower():gsub("%s+", "")
+                        local cIdKey = tostring(c.Id or ""):lower():gsub("%s+", "")
+                        local matched = metaByName[cNameKey] or metaByName[cIdKey]
+                        if matched then
+                            RaidEngine.CardMeta[c.Id] = matched.entry
+                            RaidEngine.CardNumById[c.Id] = matched.idx
+                        elseif type(idx) == "number" and RaidEngine.CardMeta[idx] and (not c.Rarity or c.Rarity == RaidEngine.CardMeta[idx].rarity) then
                             RaidEngine.CardMeta[c.Id] = RaidEngine.CardMeta[idx]
                             RaidEngine.CardNumById[c.Id] = idx
                         end
@@ -15861,7 +16095,7 @@ function RaidEngine.IsInGuildIsland()
 end
 
 function RaidEngine.IsGuildNaturalWalkActive()
-    return Config.MultiActGuildNaturalWalk == true and RaidEngine.IsInGuildIsland()
+    return (Config.MultiActGuildNaturalWalk ~= false) and RaidEngine.IsInGuildIsland()
 end
 
 -- Locates the Guild Boss waiting / summon spot (Demonic Gate / Boss arena marker) on Guild Island
@@ -16318,6 +16552,7 @@ end
 
 function RaidEngine.GetActiveBossArena()
     if not State.HRP then return nil end
+    if RaidEngine.IsInGuildIsland() then return nil end
     local assets = workspace:FindFirstChild("Assets")
     local arenas = assets and assets:FindFirstChild("BossArenas")
     if not arenas then return nil end
@@ -16645,6 +16880,7 @@ function RaidEngine.PauseDungeonForConflict(sourceName)
     RaidEngine.DungeonObjWindowUntil = 0
     RaidEngine.DungeonClearStartAt = nil
     if type(RaidEngine.ClearDungeonHoverPad) == "function" then pcall(RaidEngine.ClearDungeonHoverPad) end
+    if type(RaidEngine.CancelMatchmakingIfActive) == "function" then pcall(RaidEngine.CancelMatchmakingIfActive) end
     if RaidEngine.AutoDungeonToggle and RaidEngine.AutoDungeonToggle.SetValue then
         pcall(function() RaidEngine.AutoDungeonToggle:SetValue(false, true) end)
     end
@@ -17472,12 +17708,93 @@ function RaidEngine.GetAbyssInfo()
 end
 
 
+function RaidEngine.EnsureLiveAbyssCardsLoaded()
+    if type(RaidEngine.LiveCards) == "table" and next(RaidEngine.LiveCardsById or {}) ~= nil then
+        return
+    end
+    pcall(function()
+        local AD = safeRequire(ReplicatedStorage.Shared.Data.Abyss)
+        if type(AD) == "table" and type(AD.Cards) == "table" then
+            RaidEngine.LiveCards = AD.Cards
+            if tonumber(AD.RerollsPerCard) then
+                RaidEngine.AbyssRerollsPerCard = math.max(0, math.floor(tonumber(AD.RerollsPerCard)))
+            end
+            local metaByName = {}
+            for mIdx, mEntry in pairs(RaidEngine.CardMeta) do
+                if type(mIdx) == "number" and type(mEntry) == "table" and mEntry.name then
+                    metaByName[tostring(mEntry.name):lower():gsub("%s+", "")] = { idx = mIdx, entry = mEntry }
+                end
+            end
+            for idx, c in pairs(AD.Cards) do
+                if type(c) == "table" and c.Id then
+                    RaidEngine.LiveCardsById[c.Id] = c
+                    local cNameKey = tostring(c.Name or ""):lower():gsub("%s+", "")
+                    local cIdKey = tostring(c.Id or ""):lower():gsub("%s+", "")
+                    local matched = metaByName[cNameKey] or metaByName[cIdKey]
+                    if matched then
+                        RaidEngine.CardMeta[c.Id] = matched.entry
+                        RaidEngine.CardNumById[c.Id] = matched.idx
+                    end
+                end
+            end
+        end
+    end)
+end
+
+function RaidEngine.IsGreedCard(cardId)
+    if cardId == nil then return false end
+    RaidEngine.EnsureLiveAbyssCardsLoaded()
+    local normNum = tonumber(cardId) or RaidEngine.CardNumById[cardId]
+    local live = (RaidEngine.LiveCardsById and RaidEngine.LiveCardsById[cardId])
+        or (RaidEngine.LiveCards and (RaidEngine.LiveCards[cardId] or (normNum and RaidEngine.LiveCards[normNum])))
+    local meta = RaidEngine.CardMeta[cardId] or (normNum and RaidEngine.CardMeta[normNum])
+    local nm = tostring((live and live.Name) or (meta and meta.name) or cardId):lower():gsub("%s+", "")
+    local idS = tostring((live and live.Id) or cardId):lower():gsub("%s+", "")
+    return nm == "greed" or idS == "greed" or normNum == 18
+end
+
+function RaidEngine.IsCursedCard(cardId)
+    if cardId == nil then return false end
+    RaidEngine.EnsureLiveAbyssCardsLoaded()
+    local normNum = tonumber(cardId) or RaidEngine.CardNumById[cardId]
+    local live = (RaidEngine.LiveCardsById and RaidEngine.LiveCardsById[cardId])
+        or (RaidEngine.LiveCards and (RaidEngine.LiveCards[cardId] or (normNum and RaidEngine.LiveCards[normNum])))
+    local meta = RaidEngine.CardMeta[cardId] or (normNum and RaidEngine.CardMeta[normNum])
+    -- Always trust live game data Rarity first so newly added/reordered Cursed cards are NEVER misclassified!
+    if live and type(live.Rarity) == "string" then
+        return live.Rarity:lower() == "cursed"
+    end
+    if meta and type(meta.rarity) == "string" then
+        return meta.rarity:lower() == "cursed"
+    end
+    local nm = tostring(cardId):lower():gsub("%s+", "")
+    return nm == "glasscannon" or nm == "greed" or nm == "bloodlust" or nm == "berserker"
+        or nm == "fragilefortune" or nm == "tunnelvision" or nm:find("cursed", 1, true) ~= nil
+end
+
 function RaidEngine.ScoreCard(cardId, strategy)
+    RaidEngine.EnsureLiveAbyssCardsLoaded()
     strategy = strategy or Config.AbyssCardStrategy or "Balanced (Meta DPS+Survive)"
     local normNum = tonumber(cardId) or RaidEngine.CardNumById[cardId]
+    local live = (RaidEngine.LiveCardsById and RaidEngine.LiveCardsById[cardId])
+        or (RaidEngine.LiveCards and (RaidEngine.LiveCards[cardId] or (normNum and RaidEngine.LiveCards[normNum])))
     local meta = RaidEngine.CardMeta[cardId] or (normNum and RaidEngine.CardMeta[normNum])
-    local live = (RaidEngine.LiveCardsById and RaidEngine.LiveCardsById[cardId]) or (RaidEngine.LiveCards and RaidEngine.LiveCards[cardId])
-    local rarity = (meta and meta.rarity) or (live and live.Rarity) or "Common"
+    -- Ground-truth live.Rarity takes strict priority over static CardMeta fallback
+    local rarity = (live and live.Rarity) or (meta and meta.rarity) or "Common"
+    local dispName = (live and live.Name) or (meta and meta.name) or ("Card " .. tostring(cardId))
+    local isCursed = RaidEngine.IsCursedCard(cardId)
+    local isGreed = RaidEngine.IsGreedCard(cardId)
+
+    -- Strict Safe Survival rule: allow Greed, hard-block ALL other Cursed cards (zero bonuses!)
+    if strategy == "Safe Survival (No Risky Cursed)" and isCursed then
+        if isGreed then
+            return 95, dispName, rarity
+        end
+        -- Differentiate tie-break slightly ONLY if server forces a pick with no rerolls/skip possible (Tunnel Vision least harmful)
+        local tieOff = (dispName:lower():find("tunnel", 1, true) ~= nil) and 50 or 0
+        return -10000 + tieOff, dispName, rarity
+    end
+
     local base = 30
     if meta then
         if strategy == "Max Damage (Glass Cannon OK)" then
@@ -17488,7 +17805,7 @@ function RaidEngine.ScoreCard(cardId, strategy)
             base = meta.bal
         end
     else
-        local rarityBase = { Abyssal = 115, Fusion = 110, Epic = 82, Rare = 64, Common = 44, Cursed = (strategy == "Safe Survival (No Risky Cursed)" and -100 or 45) }
+        local rarityBase = { Abyssal = 115, Fusion = 110, Epic = 82, Rare = 64, Common = 44, Cursed = (strategy == "Safe Survival (No Risky Cursed)" and -10000 or 45) }
         base = rarityBase[rarity] or 40
     end
 
@@ -17520,7 +17837,7 @@ function RaidEngine.ScoreCard(cardId, strategy)
     if rarity == "Abyssal" then
         bonus = bonus + 250
     end
-    return base + bonus, (meta and meta.name) or (live and live.Name) or ("Card " .. tostring(cardId)), rarity
+    return base + bonus, dispName, rarity
 end
 
 function RaidEngine.GetAbyssRerollCardList()
@@ -17769,29 +18086,69 @@ function RaidEngine.HandleCardOffer(offer)
     if not ScriptRunning or type(offer) ~= "table" or type(offer.Cards) ~= "table" or #offer.Cards == 0 then
         return false
     end
+    RaidEngine.EnsureLiveAbyssCardsLoaded()
     local strategy = Config.AbyssCardStrategy or "Balanced (Meta DPS+Survive)"
+    local isSafeMode = (strategy == "Safe Survival (No Risky Cursed)")
     local wantedSet, wantedCount = nil, 0
     if Config.AbyssRerollEnabled then
         wantedSet, wantedCount = RaidEngine.GetAbyssRerollCardSet()
     end
-    local bestId, bestScore, bestName, bestRarity = nil, -math.huge, "", ""
-    for _, cid in ipairs(offer.Cards) do
-        local idNum = tonumber(cid) or cid
-        local sc, nm, rar = RaidEngine.ScoreCard(idNum, strategy)
-        if wantedCount > 0 and RaidEngine.CardMatchesWantedSet(cid, wantedSet) then
-            sc = sc + 10000
+
+    local function evaluateCurrentCards()
+        local bId, bScore, bName, bRarity = nil, -math.huge, "", ""
+        for _, cid in ipairs(offer.Cards) do
+            local idNum = tonumber(cid) or cid
+            local sc, nm, rar = RaidEngine.ScoreCard(idNum, strategy)
+            if wantedCount > 0 and RaidEngine.CardMatchesWantedSet(cid, wantedSet) then
+                -- Even if wantedSet matched, in Safe Survival NEVER boost non-Greed Cursed cards unless explicitly listed
+                if (not isSafeMode) or (not RaidEngine.IsCursedCard(idNum)) or RaidEngine.IsGreedCard(idNum) then
+                    sc = sc + 10000
+                end
+            end
+            if sc > bScore then
+                bScore = sc
+                bId = idNum
+                bName = nm
+                bRarity = rar
+            end
         end
-        if sc > bestScore then
-            bestScore = sc
-            bestId = idNum
-            bestName = nm
-            bestRarity = rar
+        return bId, bScore, bName, bRarity
+    end
+
+    local bestId, bestScore, bestName, bestRarity = evaluateCurrentCards()
+
+    -- Safe Survival: if ALL offered cards are risky Cursed cards (none are safe or Greed), use FREE per-card rerolls first to roll a safe card!
+    if isSafeMode and bestScore < 0 and Remotes.AbyssRerollCards and offer.Milestone ~= true then
+        local rerolled = {}
+        if type(offer.Rerolled) == "table" then
+            for k, v in pairs(offer.Rerolled) do rerolled[k] = tonumber(v) or 0 end
+        end
+        local maxRerolls = math.max(0, math.floor(tonumber(RaidEngine.AbyssRerollsPerCard) or 3))
+        local deadline = tonumber(offer.Deadline)
+        for slot = 1, #offer.Cards do
+            while (rerolled[slot] or 0) < maxRerolls and bestScore < 0 do
+                if not ScriptRunning or RaidEngine.IsEnded then return false end
+                if deadline and (deadline - workspace:GetServerTimeNow()) <= 1.25 then break end
+                local okR, succR, newCid, newDead = pcall(function()
+                    return Remotes.AbyssRerollCards:InvokeServer(slot)
+                end)
+                if not okR or not succR or newCid == nil then break end
+                rerolled[slot] = (rerolled[slot] or 0) + 1
+                offer.Cards[slot] = newCid
+                if type(newDead) == "number" then deadline = newDead end
+                bestId, bestScore, bestName, bestRarity = evaluateCurrentCards()
+                if bestScore >= 0 then break end
+                task.wait(0.10)
+            end
+            if bestScore >= 0 then break end
+            if deadline and (deadline - workspace:GetServerTimeNow()) <= 1.25 then break end
         end
     end
 
-    if strategy == "Safe Survival (No Risky Cursed)" and bestScore < 0 and offer.CanSkip and Remotes.AbyssSkipCards then
-        local ok = pcall(function() return Remotes.AbyssSkipCards:InvokeServer() end)
-        if ok then
+    -- Still only risky Cursed cards left -> skip via AbyssSkipCards (attempt whenever CanSkip ~= false so nil CanSkip still skips!)
+    if isSafeMode and bestScore < 0 and offer.CanSkip ~= false and Remotes.AbyssSkipCards then
+        local ok, res = pcall(function() return Remotes.AbyssSkipCards:InvokeServer() end)
+        if ok and res ~= false then
             RaidEngine.Notify("Abyss Card Picker", "Skipped all risky Cursed cards (Safe Survival)", 3.0)
             return true
         end
@@ -18046,7 +18403,9 @@ function RaidEngine.HandleBossChestsAndGates()
                     if State.HRP.Anchored then State.HRP.Anchored = false end
                     local reachedChest = false
                     if RaidEngine.IsGuildNaturalWalkActive() then
-                        reachedChest = NavEngine.WalkNaturallyTo(pos, 7.0, 12.0)
+                        reachedChest = NavEngine.WalkNaturallyTo(pos, 7.0, 12.0, function()
+                            return not Config.AutoRaid
+                        end)
                     else
                         reachedChest = NavEngine.NavigateTo(CFrame.new(pos + Vector3.new(0, 2.5, 0)), false)
                     end
@@ -18883,6 +19242,10 @@ function RaidEngine.CreateAndStartParty(mode, tier, activateNow, isAuto)
         end
 
         local gbs = RaidEngine.RefreshGuildBossState(true)
+        if isAuto and not Config.AutoRaid then
+            NavEngine.StopNaturalWalk()
+            return false, "Stopped"
+        end
         if not gbs then
             return false, "Waiting for Guild Boss state..."
         end
@@ -18922,8 +19285,14 @@ function RaidEngine.CreateAndStartParty(mode, tier, activateNow, isAuto)
             if RaidEngine.IsGuildNaturalWalkActive() then
                 local waitPos = RaidEngine.FindGuildBossWaitPos()
                 if waitPos and State.HRP and (waitPos - State.HRP.Position).Magnitude > 14.0 then
-                    NavEngine.WalkNaturallyTo(waitPos, 10.0, 6.0)
+                    NavEngine.WalkNaturallyTo(waitPos, 10.0, 6.0, function()
+                        return isAuto and not Config.AutoRaid
+                    end)
                 end
+            end
+            if isAuto and not Config.AutoRaid then
+                NavEngine.StopNaturalWalk()
+                return false, "Stopped"
             end
             if (now - (RaidEngine.LastGuildSummonAt or 0)) >= 6.0 then
                 RaidEngine.LastGuildSummonAt = now
@@ -18938,8 +19307,14 @@ function RaidEngine.CreateAndStartParty(mode, tier, activateNow, isAuto)
             if RaidEngine.IsGuildNaturalWalkActive() then
                 local waitPos = RaidEngine.FindGuildBossWaitPos()
                 if waitPos and State.HRP and (waitPos - State.HRP.Position).Magnitude > 14.0 then
-                    NavEngine.WalkNaturallyTo(waitPos, 10.0, 6.0)
+                    NavEngine.WalkNaturallyTo(waitPos, 10.0, 6.0, function()
+                        return isAuto and not Config.AutoRaid
+                    end)
                 end
+            end
+            if isAuto and not Config.AutoRaid then
+                NavEngine.StopNaturalWalk()
+                return false, "Stopped"
             end
             return false, "Waiting for Officer/Leader to summon Guild Boss..."
         end
@@ -19522,6 +19897,7 @@ do
                         pcall(MiscEngine.QueueOnTeleportNow, false)
                     end
                     task.wait(0.15)
+                    if not ScriptRunning or (not Config.AutoDungeon and not RaidEngine.ManualDungeonSearchPending) then return end
                     if Remotes.MatchmakingRespond then
                         pcall(function() Remotes.MatchmakingRespond:InvokeServer(st.Id, true) end)
                     end
@@ -19975,6 +20351,7 @@ do
             if RaidEngine.LastDungeonPromptAt then table.clear(RaidEngine.LastDungeonPromptAt) end
             if RaidEngine.LionBlockedEdges then table.clear(RaidEngine.LionBlockedEdges) end
             if RaidEngine.LionPairSkipUntil then table.clear(RaidEngine.LionPairSkipUntil) end
+            if RaidEngine.LionLastMove then table.clear(RaidEngine.LionLastMove) end
             RaidEngine.LionTileWait = nil
             RaidEngine.DungeonLionPushUntil = 0
             RaidEngine.DungeonLionBurstStart = nil
@@ -20552,10 +20929,20 @@ function RaidEngine.GetDungeonSafeRegenSpot()
 
     -- Target safe hover above mobs without stacking infinitely upward on repeated triggers
     local targetY = baseFloorY + 17.5
-    -- Cast UP from true floor + 3.0 (NOT from curP.Y which may already be pressed against a ceiling!)
-    local ceilHit = workspace:Raycast(Vector3.new(curP.X, baseFloorY + 3.0, curP.Z), Vector3.new(0, 52.0, 0), rp)
-    if ceilHit and ceilHit.Position and ceilHit.Position.Y > (baseFloorY + 9.0) then
-        targetY = math.min(targetY, ceilHit.Position.Y - 5.2)
+    -- Cast UP across a 5-point solid ceiling ring from true floor + 3.0 (skips CanCollide=false lights/banners AND skylight gaps so we NEVER drift onto the roof!)
+    local extraEx = RaidEngine.DungeonHoverPart and { RaidEngine.DungeonHoverPart } or nil
+    local lowestCeilY = nil
+    for _, off in ipairs({ Vector3.zero, Vector3.new(6, 0, 0), Vector3.new(-6, 0, 0), Vector3.new(0, 0, 6), Vector3.new(0, 0, -6) }) do
+        local cHit = NavEngine and NavEngine.RaycastSolidFloor
+            and NavEngine.RaycastSolidFloor(Vector3.new(curP.X + off.X, baseFloorY + 3.0, curP.Z + off.Z), Vector3.new(0, 52.0, 0), extraEx)
+        if cHit and cHit.Position and cHit.Position.Y > (baseFloorY + 9.0) then
+            if not lowestCeilY or cHit.Position.Y < lowestCeilY then
+                lowestCeilY = cHit.Position.Y
+            end
+        end
+    end
+    if lowestCeilY then
+        targetY = math.min(targetY, lowestCeilY - 5.2)
     end
     targetY = math.max(targetY, baseFloorY + 9.5)
     return CFrame.new(curP.X, targetY, curP.Z)
@@ -21484,7 +21871,7 @@ function RaidEngine.StepLionStatuePuzzle(targetPos)
             local rp = RaycastParams.new()
             rp.FilterType = Enum.RaycastFilterType.Exclude
             local excl = { State.Character, workspace:FindFirstChild("Living"), lionRec.model or lionRec.part }
-            if RaidEngine.DungeonHoverPad then table.insert(excl, RaidEngine.DungeonHoverPad) end
+            if RaidEngine.DungeonHoverPart then table.insert(excl, RaidEngine.DungeonHoverPart) end
             rp.FilterDescendantsInstances = excl
             local perp = Vector3.new(-dir.Z, 0, dir.X)
             for _, yOff in ipairs({ 4.5, 9.0 }) do
@@ -21499,8 +21886,17 @@ function RaidEngine.StepLionStatuePuzzle(targetPos)
             return false, nil
         end
 
-        -- 2D Grid BFS pathfinder: finds shortest collision-free push sequence around ALL other lions, walls,
-        -- AND any server-rejected edges ("Something is in the way!") so it immediately routes the other way!
+        -- Persistent per-lion anti-backtrack memory (prevents Priority 0 / Priority 0a / BFS from reversing a lion right back onto its previous cell!)
+        RaidEngine.LionLastMove = RaidEngine.LionLastMove or {}
+        local function isRecentReverseFor(lionPart, dir)
+            local lm = lionPart and RaidEngine.LionLastMove[lionPart]
+            if lm and lm.dir and (now - (lm.at or 0)) < 6.0 then
+                return dir:Dot(lm.dir) < -0.85
+            end
+            return false
+        end
+
+        -- 2D Grid BFS pathfinder: wall-aware at steps 0..10 (memoized raycasts) + anti-reverse so lions route cleanly around pillars without dead-end ping-pong!
         local function findNextPushDirBFS(lionRec, tileRec)
             local startU, startV = toUVStuds(lionRec.pos)
             local goalU, goalV = toUVStuds(tileRec.pos)
@@ -21512,88 +21908,146 @@ function RaidEngine.StepLionStatuePuzzle(targetPos)
                 { du = 0, dv = 1, dir = axisV, name = "+V" },
                 { du = 0, dv = -1, dir = -axisV, name = "-V" },
             }
-            -- Order BFS expansion toward goal first for straightest paths
+            -- Order BFS expansion toward goal first for straightest paths, deprioritizing immediate backtrack
             table.sort(stepDefs, function(a, b)
-                local sa = a.du * du0 + a.dv * dv0
-                local sb = b.du * du0 + b.dv * dv0
+                local revA = isRecentReverseFor(lionRec.part, a.dir) and -1000 or 0
+                local revB = isRecentReverseFor(lionRec.part, b.dir) and -1000 or 0
+                local sa = a.du * du0 + a.dv * dv0 + revA
+                local sb = b.du * du0 + b.dv * dv0 + revB
                 return sa > sb
             end)
+
+            -- Reusable raycast params for mid-path pillar/wall checks (steps 1..8)
+            local bfsRp = RaycastParams.new()
+            bfsRp.FilterType = Enum.RaycastFilterType.Exclude
+            local bfsExcl = { State.Character, workspace:FindFirstChild("Living"), lionRec.model or lionRec.part }
+            for _, al in ipairs(allLions) do
+                if al.model then table.insert(bfsExcl, al.model) elseif al.part then table.insert(bfsExcl, al.part) end
+            end
+            if RaidEngine.DungeonHoverPart then table.insert(bfsExcl, RaidEngine.DungeonHoverPart) end
+            bfsRp.FilterDescendantsInstances = bfsExcl
+            local wallEdgeCache = {}
+            local function isStepWallBlocked(cU, cV, sd)
+                local wKey = edgeMemKey(cU, cV, sd.name)
+                local cached = wallEdgeCache[wKey]
+                if cached ~= nil then return cached end
+                local cWorld = originPos + axisU * cU + axisV * cV
+                local perp = Vector3.new(-sd.dir.Z, 0, sd.dir.X)
+                local blocked = false
+                for _, lat in ipairs({ 0, -8.8, 8.8 }) do
+                    local orig = Vector3.new(cWorld.X, floorY + 6.5, cWorld.Z) + sd.dir * 10.2 + perp * lat
+                    local hit = workspace:Raycast(orig, sd.dir * (cellSize + 1.2), bfsRp)
+                    if hit and hit.Instance and hit.Instance.CanCollide and hit.Instance.Size.Y >= 4.0 then
+                        blocked = true
+                        break
+                    end
+                end
+                wallEdgeCache[wKey] = blocked
+                return blocked
+            end
 
             -- Pre-check immediate 4 wall/lion/memory-blocked directions at (0,0) once
             local firstStepBlocked = {}
             local anyFirstClear = false
+            local anyNonRevClear = false
             for si, sd in ipairs(stepDefs) do
                 local blk = isDirBlockedFor(lionRec, sd.dir, false)
                 firstStepBlocked[si] = blk
-                if not blk then anyFirstClear = true end
+                if not blk then
+                    anyFirstClear = true
+                    if not isRecentReverseFor(lionRec.part, sd.dir) then
+                        anyNonRevClear = true
+                    end
+                end
             end
             -- Safety release: if all 4 edges at this cell were temporarily marked blocked in memory, re-evaluate ignoring memory
             if not anyFirstClear then
                 for si, sd in ipairs(stepDefs) do
                     RaidEngine.LionBlockedEdges[edgeMemKey(startU, startV, sd.name)] = nil
                     firstStepBlocked[si] = isDirBlockedFor(lionRec, sd.dir, true)
+                    if not firstStepBlocked[si] and not isRecentReverseFor(lionRec.part, sd.dir) then
+                        anyNonRevClear = true
+                    end
                 end
             end
 
-            local queue = { { cu = 0, cv = 0, firstDir = nil, steps = 0 } }
-            local visited = { ["0,0"] = true }
-            local head = 1
-            local maxExpansions = 220
-            local bestPartialDir = nil
-            local bestPartialDist = math.abs(du0) + math.abs(dv0)
+            local function runBFS(banImmediateReverse)
+                local queue = { { cu = 0, cv = 0, firstDir = nil, steps = 0 } }
+                local visited = { ["0,0"] = true }
+                local head = 1
+                local maxExpansions = 180
+                local bestPartialDir = nil
+                local bestPartialDist = math.abs(du0) + math.abs(dv0)
 
-            while head <= #queue and head <= maxExpansions do
-                local cur = queue[head]
-                head = head + 1
-                local curU = startU + cur.cu * cellSize
-                local curV = startV + cur.cv * cellSize
-                local errU = math.abs(curU - goalU)
-                local errV = math.abs(curV - goalV)
-                -- Goal reached: strictly inside the 23x23 LionTile TileHug trigger box!
-                if cur.firstDir and errU <= 6.2 and errV <= 6.2 then
-                    return cur.firstDir, cur.steps, true
-                end
-                if cur.firstDir then
-                    local manh = errU + errV
-                    if manh + 0.5 < bestPartialDist then
-                        bestPartialDist = manh
-                        bestPartialDir = cur.firstDir
+                while head <= #queue and head <= maxExpansions do
+                    local cur = queue[head]
+                    head = head + 1
+                    local curU = startU + cur.cu * cellSize
+                    local curV = startV + cur.cv * cellSize
+                    local errU = math.abs(curU - goalU)
+                    local errV = math.abs(curV - goalV)
+                    -- Goal reached: strictly inside the 23x23 LionTile TileHug trigger box!
+                    if cur.firstDir and errU <= 6.2 and errV <= 6.2 then
+                        return cur.firstDir, cur.steps, true
                     end
-                end
-                if cur.steps < 18 then
-                    for si, sd in ipairs(stepDefs) do
-                        local nu = cur.cu + sd.du
-                        local nv = cur.cv + sd.dv
-                        local key = tostring(nu) .. "," .. tostring(nv)
-                        if not visited[key] then
-                            local canStep = true
-                            if cur.steps == 0 and firstStepBlocked[si] then
-                                canStep = false
-                            elseif isEdgeMemBlocked(curU, curV, sd.name) then
-                                canStep = false
-                            else
-                                local wU = startU + nu * cellSize
-                                local wV = startV + nv * cellSize
-                                if wU < minRoomU or wU > maxRoomU or wV < minRoomV or wV > maxRoomV then
+                    if cur.firstDir then
+                        local manh = errU + errV
+                        if manh + 0.5 < bestPartialDist then
+                            bestPartialDist = manh
+                            bestPartialDir = cur.firstDir
+                        end
+                    end
+                    if cur.steps < 16 then
+                        for si, sd in ipairs(stepDefs) do
+                            local nu = cur.cu + sd.du
+                            local nv = cur.cv + sd.dv
+                            local key = tostring(nu) .. "," .. tostring(nv)
+                            if not visited[key] then
+                                local canStep = true
+                                if cur.steps == 0 and firstStepBlocked[si] then
                                     canStep = false
-                                elseif hitsOtherLionAtUV(lionRec, wU, wV) ~= nil then
+                                elseif cur.steps == 0 and banImmediateReverse and isRecentReverseFor(lionRec.part, sd.dir) then
                                     canStep = false
+                                elseif isEdgeMemBlocked(curU, curV, sd.name) then
+                                    canStep = false
+                                else
+                                    local wU = startU + nu * cellSize
+                                    local wV = startV + nv * cellSize
+                                    if wU < minRoomU or wU > maxRoomU or wV < minRoomV or wV > maxRoomV then
+                                        canStep = false
+                                    elseif hitsOtherLionAtUV(lionRec, wU, wV) ~= nil then
+                                        canStep = false
+                                    elseif cur.steps >= 1 and cur.steps <= 8 and isStepWallBlocked(curU, curV, sd) then
+                                        canStep = false
+                                    end
                                 end
-                            end
-                            if canStep then
-                                visited[key] = true
-                                table.insert(queue, {
-                                    cu = nu,
-                                    cv = nv,
-                                    firstDir = cur.firstDir or sd.dir,
-                                    steps = cur.steps + 1,
-                                })
+                                if canStep then
+                                    visited[key] = true
+                                    table.insert(queue, {
+                                        cu = nu,
+                                        cv = nv,
+                                        firstDir = cur.firstDir or sd.dir,
+                                        steps = cur.steps + 1,
+                                    })
+                                end
                             end
                         end
                     end
                 end
+                return bestPartialDir, nil, false
             end
-            return bestPartialDir, nil, false
+
+            -- Pass 1: find path WITHOUT immediately reversing the last move (kills back-and-forth dead-end loops!)
+            if anyNonRevClear then
+                local d1, s1, ok1 = runBFS(true)
+                if ok1 then return d1, s1, true end
+                -- Pass 2: if a full path requires backtracking out of a real cul-de-sac, allow full goal path only
+                local d2, s2, ok2 = runBFS(false)
+                if ok2 then return d2, s2, true end
+                if d1 then return d1, s1, false end
+                return d2, s2, false
+            end
+            return runBFS(false)
         end
 
         table.sort(matchedPairs, function(a, b) return a.dist < b.dist end)
@@ -21621,7 +22075,9 @@ function RaidEngine.StepLionStatuePuzzle(targetPos)
             if gDir ~= nil then
                 local cU, cV = toUVStuds(mp.lion.pos)
                 local nU, nV = toUVStuds(mp.lion.pos + gDir * cellSize)
-                if not isEdgeMemBlocked(cU, cV, dirToName(gDir)) and hitsOtherLionAtUV(mp.lion, nU, nV) == nil then
+                if not isEdgeMemBlocked(cU, cV, dirToName(gDir))
+                    and not isRecentReverseFor(mp.lion.part, gDir)
+                    and hitsOtherLionAtUV(mp.lion, nU, nV) == nil then
                     gClear = true
                 end
             end
@@ -21633,11 +22089,9 @@ function RaidEngine.StepLionStatuePuzzle(targetPos)
         local chosen = nil
         local curTrackedPart = RaidEngine.LionPushTrack and RaidEngine.LionPushTrack.model or nil
 
-        -- Priority 0 (PRE-EVICT Green-Tile Corner Overlaps — runs BEFORE DungeonGuide & BFS!):
-        -- If ANY free lion has even a corner/pixel physically inside an open green tile's real bounding box
-        -- (~22.5x22.5 studs = tile half 11.5 + lion half 10.2 + 0.8 margin) AND that lion is NOT supposed to be
-        -- on that tile (matched to a different tile, marked wrong, or its DungeonGuide points away from it),
-        -- evict that overlapping lion OUT of the green tile FIRST so other lions never ping-pong trying to enter!
+        -- Priority 0 (PRE-EVICT Direct Green-Tile Obstructions — runs BEFORE DungeonGuide & BFS):
+        -- Only evicts when a wrong/other lion is physically obstructing the tile landing box (<= 16.5 studs, NOT 22.5 = 2 cells away!),
+        -- respects LionPairSkipUntil, and NEVER reverses a lion back along its immediate previous move!
         do
             local matchedTileByLion = {}
             local matchedLionByTile = {}
@@ -21652,32 +22106,34 @@ function RaidEngine.StepLionStatuePuzzle(targetPos)
                 local intruder = nil
                 local intruderDist = math.huge
                 for _, fl in ipairs(freeLions) do
-                    local fU, fV = toUVStuds(fl.pos)
-                    local ovLim = getTileOverlapThreshold(fl, ot)
-                    if math.abs(fU - tU) < ovLim and math.abs(fV - tV) < ovLim then
-                        local ownTile = matchedTileByLion[fl.part]
-                        local isWrong = isWrongLionForTile(fl.part, ot.part)
-                        local assignedElsewhere = (ownTile ~= nil and ownTile.part ~= ot.part)
-                        local guidePointsAway = false
-                        if fl.guideDir then
-                            local toT = Vector3.new(ot.pos.X - fl.pos.X, 0, ot.pos.Z - fl.pos.Z)
-                            if toT.Magnitude > 4.0 and fl.guideDir:Dot(toT.Unit) < -0.25 then
-                                guidePointsAway = true
+                    if now >= (RaidEngine.LionPairSkipUntil[fl.part] or 0) then
+                        local fU, fV = toUVStuds(fl.pos)
+                        local ovLim = math.min(getTileOverlapThreshold(fl, ot) - 5.5, 16.5)
+                        if math.abs(fU - tU) < ovLim and math.abs(fV - tV) < ovLim then
+                            local ownTile = matchedTileByLion[fl.part]
+                            local isWrong = isWrongLionForTile(fl.part, ot.part)
+                            local assignedElsewhere = (ownTile ~= nil and ownTile.part ~= ot.part)
+                            local guidePointsAway = false
+                            if fl.guideDir then
+                                local toT = Vector3.new(ot.pos.X - fl.pos.X, 0, ot.pos.Z - fl.pos.Z)
+                                if toT.Magnitude > 4.0 and fl.guideDir:Dot(toT.Unit) < -0.25 then
+                                    guidePointsAway = true
+                                end
                             end
-                        end
-                        -- Evict if it's clearly NOT the intended lion for this tile (or marked wrong / guide points away while another lion exists)
-                        if isWrong or assignedElsewhere or (guidePointsAway and intendedLion ~= nil and intendedLion.part ~= fl.part) then
-                            local dd = math.abs(fU - tU) + math.abs(fV - tV)
-                            if dd < intruderDist then
-                                intruderDist = dd
-                                intruder = fl
+                            -- Evict ONLY if it's clearly NOT the intended lion for this tile (or proven wrong)
+                            if isWrong or assignedElsewhere or (guidePointsAway and intendedLion ~= nil and intendedLion.part ~= fl.part) then
+                                local dd = math.abs(fU - tU) + math.abs(fV - tV)
+                                if dd < intruderDist then
+                                    intruderDist = dd
+                                    intruder = fl
+                                end
                             end
                         end
                     end
                 end
                 if intruder then
                     local iU, iV = toUVStuds(intruder.pos)
-                    local ovLim = getTileOverlapThreshold(intruder, ot)
+                    local ovLim = math.min(getTileOverlapThreshold(intruder, ot) - 5.5, 16.5)
                     local ownTile = matchedTileByLion[intruder.part]
                     local ownU, ownV = nil, nil
                     if ownTile then
@@ -21687,7 +22143,8 @@ function RaidEngine.StepLionStatuePuzzle(targetPos)
                     local lastDirForIntruder = (prevTrk and prevTrk.model == intruder.part) and prevTrk.lastDir or nil
                     local bestEvictDir, bestEvictScore = nil, -math.huge
                     for _, ad in ipairs({ axisU, -axisU, axisV, -axisV }) do
-                        if not isDirBlockedFor(intruder, ad) then
+                        local isRev = isRecentReverseFor(intruder.part, ad) or (lastDirForIntruder ~= nil and ad:Dot(lastDirForIntruder) < -0.85)
+                        if (not isRev) and (not isDirBlockedFor(intruder, ad)) then
                             local nU, nV = toUVStuds(intruder.pos + ad * cellSize)
                             local clearsTile = (math.abs(nU - tU) >= ovLim or math.abs(nV - tV) >= ovLim)
                             local curTileDist = math.abs(iU - tU) + math.abs(iV - tV)
@@ -21700,9 +22157,6 @@ function RaidEngine.StepLionStatuePuzzle(targetPos)
                                 local curOwn = math.abs(iU - ownU) + math.abs(iV - ownV)
                                 local newOwn = math.abs(nU - ownU) + math.abs(nV - ownV)
                                 sc = sc + (curOwn - newOwn) * 1.2
-                            end
-                            if lastDirForIntruder and ad:Dot(lastDirForIntruder) < -0.85 then
-                                sc = sc - 120.0
                             end
                             if sc > bestEvictScore then
                                 bestEvictScore = sc
@@ -21989,12 +22443,12 @@ function RaidEngine.StepLionStatuePuzzle(targetPos)
             local distToSide = Vector3.new(pushSidePos.X - myPos.X, 0, pushSidePos.Z - myPos.Z).Magnitude
             local yOff = math.abs(myPos.Y - standY)
             if distToSide > 2.4 or (useAirPush and yOff > 2.6) then
-                -- Glide directly (unaffected by spider WalkSpeed slows!) around flank if on opposite side, then onto exact push face
+                -- Glide directly (unaffected by spider WalkSpeed slows!) around flank outside the 15.2-stud Lion push box (18.5 studs!) so we NEVER accidentally bump the lion sideways!
                 local toMe = Vector3.new(myPos.X - lionFloor.X, 0, myPos.Z - lionFloor.Z)
-                if toMe.Magnitude < 26.0 and toMe:Dot(pushDir) > -3.0 then
+                if toMe.Magnitude < 28.0 and toMe:Dot(pushDir) > -4.0 then
                     local perp = Vector3.new(-pushDir.Z, 0, pushDir.X)
                     local sideSign = (toMe:Dot(perp) >= 0) and 1 or -1
-                    local rawFlank = lionFloor + perp * (sideSign * 15.5) - pushDir * 6.0
+                    local rawFlank = lionFloor + perp * (sideSign * 18.5) - pushDir * 11.4
                     local flankY = useAirPush and RaidEngine.EnsureDungeonHoverPad(rawFlank.X, floorY, rawFlank.Z, lionHoverH) or standY
                     local flankPos = Vector3.new(rawFlank.X, flankY, rawFlank.Z)
                     RaidEngine.MoveOnDungeonFloor(flankPos, 3.0, pushSidePos, true)
@@ -22058,15 +22512,17 @@ function RaidEngine.StepLionStatuePuzzle(targetPos)
             pcall(function() State.Humanoid:Move(Vector3.zero, false) end)
 
             if moved then
-                -- Lion started sliding! Wait for MoveTime (0.40s) tween to settle cleanly
+                -- Lion started sliding! Record anti-backtrack move & wait for MoveTime (0.40s) tween to settle cleanly
                 trk.stalls = 0
                 trk.altUntil = 0
                 trk.lastDir = pushDir
+                RaidEngine.LionLastMove[bestLion.part] = { dir = pushDir, fromPos = startLionPos, at = os.clock() }
                 task.wait(0.45)
                 if bestLion.part and bestLion.part.Parent then
                     local newPos = bestLion.part.Position
                     trk.lastPos = newPos
-                    -- Ping-pong / oscillation detector: if this lion keeps bouncing between the same cells without getting closer, yield to another lion!
+                    RaidEngine.LionLastMove[bestLion.part].toPos = newPos
+                    -- Ping-pong / oscillation detector: if this lion revisits a cell within 18s without getting closer, block the bouncing edge & yield immediately!
                     local newDist = manhattanUV(newPos, bestTile.pos)
                     if newDist + 2.0 < (trk.bestDist or math.huge) then
                         trk.bestDist = newDist
@@ -22076,17 +22532,19 @@ function RaidEngine.StepLionStatuePuzzle(targetPos)
                         trk.history = trk.history or {}
                         local revisited = false
                         for _, h in ipairs(trk.history) do
-                            if (nowT - h.t) < 12.0 and Vector3.new(newPos.X - h.pos.X, 0, newPos.Z - h.pos.Z).Magnitude < 4.5 then
+                            if (nowT - h.t) < 18.0 and Vector3.new(newPos.X - h.pos.X, 0, newPos.Z - h.pos.Z).Magnitude < 5.0 then
                                 revisited = true
                                 break
                             end
                         end
                         table.insert(trk.history, { pos = newPos, t = nowT })
-                        if #trk.history > 8 then table.remove(trk.history, 1) end
+                        if #trk.history > 10 then table.remove(trk.history, 1) end
                         if revisited then
                             trk.oscillations = (trk.oscillations or 0) + 1
-                            if trk.oscillations >= 2 then
-                                RaidEngine.LionPairSkipUntil[bestLion.part] = nowT + 8.0
+                            local nU2, nV2 = toUVStuds(newPos)
+                            RaidEngine.LionBlockedEdges[edgeMemKey(nU2, nV2, dirToName(-pushDir))] = nowT + 18.0
+                            if trk.oscillations >= 1 then
+                                RaidEngine.LionPairSkipUntil[bestLion.part] = nowT + 10.0
                                 trk.oscillations = 0
                                 trk.history = {}
                                 return 0.08
@@ -22129,7 +22587,7 @@ function RaidEngine.StepLionStatuePuzzle(targetPos)
                 trk.stalls = (trk.stalls or 0) + 1
                 if (not knockedAway and pressedDur >= 0.70) or trk.stalls >= 2 then
                     local sU, sV = toUVStuds(startLionPos)
-                    RaidEngine.LionBlockedEdges[edgeMemKey(sU, sV, dirToName(pushDir))] = os.clock() + 20.0
+                    RaidEngine.LionBlockedEdges[edgeMemKey(sU, sV, dirToName(pushDir))] = os.clock() + 45.0
                     trk.altUntil = os.clock() + 3.5
                 end
                 if trk.stalls >= 4 then
@@ -24707,8 +25165,10 @@ task.spawn(function()
         local inRun = RaidEngine.IsInActiveRun()
         local inLobby = RaidEngine.IsInAbyssLobby()
         local inDungeonRun = RaidEngine.IsInDungeonRun()
-        -- Strictly isolate AutoDungeon from AutoRaid inside a Dungeon so turning AutoDungeon OFF stops immediately!
-        local activeAuto = inDungeonRun and (Config.AutoDungeon == true) or (Config.AutoRaid or Config.AutoDungeon)
+        -- Strictly isolate AutoDungeon vs AutoRaid inside active runs so turning either OFF stops immediately!
+        local activeAuto = inDungeonRun and (Config.AutoDungeon == true)
+            or (inRun and (Config.AutoRaid == true))
+            or ((not inRun) and (Config.AutoRaid == true or Config.AutoDungeon == true))
         State.IsInRaid = (activeAuto and inRun) or false
         if not inDungeonRun or not Config.AutoDungeon then
             RaidEngine.DungeonSuppressAttack = false
@@ -24732,8 +25192,8 @@ task.spawn(function()
                     end
                 end
                 local activeArena = RaidEngine.GetActiveBossArena()
-                -- Dedicated single-owner Boss Arena FSM (Asura / Island Boss Arenas) — completely isolated from Abyss/Tower/Dungeon loop!
-                if activeArena and not RaidEngine.IsInAbyssRun() and not inDungeonRun then
+                -- Dedicated single-owner Boss Arena FSM (Asura / Island Boss Arenas) — completely isolated from Abyss/Tower/Dungeon/Guild Island!
+                if activeArena and not RaidEngine.IsInAbyssRun() and not inDungeonRun and not RaidEngine.IsInGuildIsland() then
                     loopDelay = RaidEngine.StepAsuraBossArena(activeArena)
                     task.wait(loopDelay)
                     continue
@@ -25334,6 +25794,9 @@ task.spawn(function()
             if State.IsInRaid or not Config.AutoMobFarm then
                 CombatEngine.ActiveStanceCF = nil
             end
+            if NavEngine and NavEngine.GuildPath ~= nil then
+                pcall(NavEngine.StopNaturalWalk)
+            end
             RaidEngine.AsuraState = "IDLE"
             if RaidEngine.RecoveringHP or RaidEngine.SkyAnchorCF then
                 RaidEngine.ClearHealAnchor(true)
@@ -25364,26 +25827,43 @@ end)
 -- ===================================================================
 -- 10B. MULTI-ACTIVITY AFK FARM ORCHESTRATOR (Guild Boss [6h] -> Abyss [12h] -> Main Farm)
 -- ===================================================================
+function RaidEngine.PauseMultiActivityForManualOverride(sourceName, silent)
+    if not Config.MultiActEnabled then return false end
+    Config.MultiActEnabled = false
+    Config.MultiActSavedTicketMode = ""
+    RaidEngine.MultiActGuildArrivedAt = nil
+    RaidEngine.MultiActGuildPostResetAt = nil
+    RaidEngine.MultiActForceExitDungeon = false
+    RaidEngine.PendingAbyssLeave = false
+    if RaidEngine.MultiActToggle and RaidEngine.MultiActToggle.SetValue then
+        pcall(function() RaidEngine.MultiActToggle:SetValue(false, true) end)
+    end
+    if type(RaidEngine.UpdateMultiActivityStatusUI) == "function" then
+        pcall(RaidEngine.UpdateMultiActivityStatusUI)
+    end
+    if ConfigManager and type(ConfigManager.ScheduleSave) == "function" then
+        ConfigManager.ScheduleSave(0.05)
+    end
+    if not silent then
+        Notify("Multi-Activity AFK", string.format("Paused Multi-Activity AFK because %s was manually changed.", tostring(sourceName or "a farm toggle")), 3.5)
+    end
+    return true
+end
+
 function RaidEngine.SyncMultiActToggles(wantRaid, wantDungeon, raidModeStr)
+    -- Race-condition guard: if Multi-Activity AFK was disabled while an async step was yielding, NEVER re-enable farm toggles!
+    if (wantRaid or wantDungeon) and not Config.MultiActEnabled then return end
     local changed = false
     if wantDungeon then wantRaid = false end
-    if Config.AutoDungeon ~= (wantDungeon == true) then
-        Config.AutoDungeon = (wantDungeon == true)
+    local targetDungeon = (wantDungeon == true)
+    local targetRaid = (wantRaid == true)
+    if Config.AutoDungeon ~= targetDungeon then
+        Config.AutoDungeon = targetDungeon
         changed = true
-        if RaidEngine.AutoDungeonToggle and RaidEngine.AutoDungeonToggle.SetValue then
-            pcall(function() RaidEngine.AutoDungeonToggle:SetValue(Config.AutoDungeon, true) end)
-        end
     end
-    if Config.AutoRaid ~= (wantRaid == true) then
-        Config.AutoRaid = (wantRaid == true)
+    if Config.AutoRaid ~= targetRaid then
+        Config.AutoRaid = targetRaid
         changed = true
-        if RaidEngine.AutoRaidToggle and RaidEngine.AutoRaidToggle.SetValue then
-            pcall(function() RaidEngine.AutoRaidToggle:SetValue(Config.AutoRaid, true) end)
-        end
-    end
-    if RaidEngine.AutoAbyssToggle and RaidEngine.AutoAbyssToggle.SetValue then
-        local wantAbyssToggle = (Config.AutoRaid == true) and (RaidEngine.NormalizeMode(raidModeStr or Config.RaidMode) == "Abyss")
-        pcall(function() RaidEngine.AutoAbyssToggle:SetValue(wantAbyssToggle, true) end)
     end
     if type(raidModeStr) == "string" and raidModeStr ~= "" then
         local norm = RaidEngine.NormalizeMode(raidModeStr)
@@ -25397,8 +25877,45 @@ function RaidEngine.SyncMultiActToggles(wantRaid, wantDungeon, raidModeStr)
             end
         end
     end
+    -- Always sync all three visual toggles unconditionally and keep AutoRaidToggle & AutoAbyssToggle mutually exclusive!
+    local finalMode = RaidEngine.NormalizeMode((type(raidModeStr) == "string" and raidModeStr ~= "") and raidModeStr or Config.RaidMode)
+    local wantAbyssToggle = (Config.AutoRaid == true) and (finalMode == "Abyss")
+    local wantRaidToggle = (Config.AutoRaid == true) and (not wantAbyssToggle)
+    if RaidEngine.AutoDungeonToggle and RaidEngine.AutoDungeonToggle.SetValue then
+        pcall(function() RaidEngine.AutoDungeonToggle:SetValue(Config.AutoDungeon == true, true) end)
+    end
+    if RaidEngine.AutoRaidToggle and RaidEngine.AutoRaidToggle.SetValue then
+        pcall(function() RaidEngine.AutoRaidToggle:SetValue(wantRaidToggle, true) end)
+    end
+    if RaidEngine.AutoAbyssToggle and RaidEngine.AutoAbyssToggle.SetValue then
+        pcall(function() RaidEngine.AutoAbyssToggle:SetValue(wantAbyssToggle, true) end)
+    end
     if changed and ConfigManager and ConfigManager.ScheduleSave then
         ConfigManager.ScheduleSave(0.15)
+    end
+end
+
+function RaidEngine.SetMultiActAutoEnterSynced(forDungeon, forGuildLeave)
+    if not Config.MultiActEnabled then return end
+    if forDungeon then
+        Config.DungeonAutoEnterLobby = true
+        if RaidEngine._DungeonAutoEnterToggle and RaidEngine._DungeonAutoEnterToggle.SetValue then
+            pcall(function() RaidEngine._DungeonAutoEnterToggle:SetValue(true, true) end)
+        end
+    else
+        Config.RaidAutoCreateStart = true
+        if RaidEngine._AbyssAutoEnterToggle and RaidEngine._AbyssAutoEnterToggle.SetValue then
+            pcall(function() RaidEngine._AbyssAutoEnterToggle:SetValue(true, true) end)
+        end
+        if RaidEngine._RaidAutoEnterToggle and RaidEngine._RaidAutoEnterToggle.SetValue then
+            pcall(function() RaidEngine._RaidAutoEnterToggle:SetValue(true, true) end)
+        end
+        if forGuildLeave then
+            Config.GuildBossAutoLeaveAfterKill = true
+            if RaidEngine._GuildAutoLeaveToggle and RaidEngine._GuildAutoLeaveToggle.SetValue then
+                pcall(function() RaidEngine._GuildAutoLeaveToggle:SetValue(true, true) end)
+            end
+        end
     end
 end
 
@@ -25467,6 +25984,7 @@ function RaidEngine.PauseTicketFarmForMultiAct()
 end
 
 function RaidEngine.RestoreTicketFarmForMultiAct()
+    if not Config.MultiActEnabled then return end
     local saved = tostring(Config.MultiActSavedTicketMode or "")
     if saved == "MultiWorld" then
         Config.MultiWorldTicketFarm = true
@@ -25533,8 +26051,7 @@ function RaidEngine.StepMultiActivityOrchestrator()
 
         if inGuild then
             RaidEngine.MultiActGuildArrivedAt = RaidEngine.MultiActGuildArrivedAt or now
-            Config.RaidAutoCreateStart = true
-            Config.GuildBossAutoLeaveAfterKill = true
+            RaidEngine.SetMultiActAutoEnterSynced(false, true)
             RaidEngine.SyncMultiActToggles(true, false, "Guild Boss")
 
             -- Wait-timeout guard if no Officer/Leader summons after scheduled reset
@@ -25646,8 +26163,7 @@ function RaidEngine.StepMultiActivityOrchestrator()
         end
 
         -- On Main Island: travel to Guild Island via RaidEngine ("Guild Boss" mode handles TravelToIsland + potion pre-stock)
-        Config.RaidAutoCreateStart = true
-        Config.GuildBossAutoLeaveAfterKill = true
+        RaidEngine.SetMultiActAutoEnterSynced(false, true)
         RaidEngine.SyncMultiActToggles(true, false, "Guild Boss")
         return
     end
@@ -25730,7 +26246,7 @@ function RaidEngine.StepMultiActivityOrchestrator()
             return
         end
 
-        Config.RaidAutoCreateStart = true
+        RaidEngine.SetMultiActAutoEnterSynced(false, false)
         RaidEngine.SyncMultiActToggles(true, false, "Abyss")
         return
     end
@@ -25801,7 +26317,7 @@ function RaidEngine.StepMultiActivityOrchestrator()
             end
             return
         end
-        Config.DungeonAutoEnterLobby = true
+        RaidEngine.SetMultiActAutoEnterSynced(true, false)
         RaidEngine.SyncMultiActToggles(false, true)
         return
     end
@@ -25853,6 +26369,7 @@ function RaidEngine.StepMultiActivityOrchestrator()
         return
     end
 
+    if not Config.MultiActEnabled then return end
     local tfMode = tostring(Config.MultiActTicketFarmMode or "Disabled")
     if tfMode == "Multi-World Ticket Farm" then
         Config.MultiActSavedTicketMode = ""
@@ -25895,6 +26412,7 @@ function RaidEngine.StepMultiActivityOrchestrator()
         if (now - (RaidEngine.LastMultiActSwitchAt or 0)) >= 6.0 then
             RaidEngine.LastMultiActSwitchAt = now
             pcall(RaidEngine.RunPreRunIslandMaintenance, false)
+            if not Config.MultiActEnabled then return end
             RaidEngine.Notify("Multi-Activity AFK", "Tower Of Hell / Asura is on Island 4 -> Traveling to Crimson Sakura Isles!", 3.5)
             RaidEngine.FlushAndQueueTeleport()
             if Remotes.TeleportToIsland then
@@ -25903,7 +26421,8 @@ function RaidEngine.StepMultiActivityOrchestrator()
         end
         return
     end
-    Config.RaidAutoCreateStart = true
+    if not Config.MultiActEnabled then return end
+    RaidEngine.SetMultiActAutoEnterSynced(false, false)
     if tfMode == "Multi-World Ticket Farm" or tfMode == "Asura (Local World)" then
         -- Let ResolveEffectiveMode() / MultiWorld planner choose Asura/World Bosses when tickets == 0 and Tower Of Hell when tickets >= 1!
         local effTowerMode = (type(RaidEngine.ResolveEffectiveMode) == "function" and RaidEngine.ResolveEffectiveMode()) or "Tower Of Hell"
@@ -26509,7 +27028,7 @@ function MiscEngine.GetQueueTeleportFunc()
     return nil
 end
 
-MiscEngine.DefaultLoaderCode = 'https://raw.githubusercontent.com/juanjesusmcsalad/some-silly-pathfinding/refs/heads/main/re"))()'
+MiscEngine.DefaultLoaderCode = 'loadstring(game:HttpGet("https://raw.githubusercontent.com/juanjesusmcsalad/some-silly-pathfinding/refs/heads/main/re"))()'
 
 function MiscEngine.ResolveAutoExecPayload()
     local innerCode = MiscEngine.DefaultLoaderCode
@@ -34971,7 +35490,7 @@ do
 
     function State.StopAllAutomation(silent)
         local offKeys = {
-            "AutoMine", "AutoMobFarm", "AutoRaid", "AutoAsuraToTower", "MultiWorldTicketFarm",
+            "MultiActEnabled", "AutoMine", "AutoMobFarm", "AutoRaid", "AutoAsuraToTower", "MultiWorldTicketFarm",
             "AutoAsuraTowerSpending", "AutoDungeon", "AutoForgeArmor", "WeaponHuntRunning",
             "AutoCraft", "AutoEnhanceWeapon", "AutoBuyPotions", "AutoBuyPotionsOnDeath",
             "AutoUsePotions", "AutoSellMenuEnabled", "AutoDepotOres", "AutoSellRunes", "AutoSellMobLootWhenFull",
@@ -34982,6 +35501,7 @@ do
         for _, k in ipairs(offKeys) do
             Config[k] = false
         end
+        Config.MultiActSavedTicketMode = ""
         for _, tog in pairs(State.AutomationToggles) do
             if tog and type(tog.SetValue) == "function" then
                 pcall(function() tog:SetValue(false, true) end)
@@ -34991,6 +35511,7 @@ do
             MiningEngine and MiningEngine.AutoMineToggle,
             CombatEngine and CombatEngine.AutoMobFarmToggle,
             ForgeEngine and ForgeEngine.WeaponHuntRunToggle,
+            RaidEngine and RaidEngine.MultiActToggle,
             RaidEngine and RaidEngine.AutoRaidToggle,
             RaidEngine and RaidEngine.AutoAbyssToggle,
             RaidEngine and RaidEngine.AutoDungeonToggle,
@@ -35045,6 +35566,11 @@ do
             MiningEngine.PartnerRock = nil
         end
         if RaidEngine then
+            RaidEngine.MultiActGuildArrivedAt = nil
+            RaidEngine.MultiActGuildPostResetAt = nil
+            RaidEngine.MultiActForceExitDungeon = false
+            RaidEngine.PendingAbyssLeave = false
+            RaidEngine.ManualDungeonSearchPending = false
             RaidEngine.MineYieldActive = false
             RaidEngine.AsuraState = "IDLE"
             RaidEngine.PartyLaunchHoldUntil = 0
@@ -35054,8 +35580,12 @@ do
             RaidEngine.DungeonSuppressAttack = false
             RaidEngine.DungeonStatusText = "Idle"
             RaidEngine.StatusText = "Idle"
+            pcall(RaidEngine.CancelMatchmakingIfActive)
             pcall(RaidEngine.ClearHealAnchor, true)
             pcall(RaidEngine.ClearDungeonHoverPad)
+            if type(RaidEngine.UpdateMultiActivityStatusUI) == "function" then
+                pcall(RaidEngine.UpdateMultiActivityStatusUI)
+            end
         end
         if CombatEngine then
             CombatEngine.ClearStanceLock()
@@ -35071,6 +35601,7 @@ do
             NavEngine.IsGliding = false
             NavEngine.CachedRock = nil
             NavEngine.ActiveGlideId = (NavEngine.ActiveGlideId or 0) + 1
+            pcall(NavEngine.StopNaturalWalk)
             pcall(NavEngine.SurfaceIfUnderground)
             pcall(NavEngine.RestoreCharacterPhysics)
         end
@@ -35084,7 +35615,9 @@ do
                 State.Humanoid:Move(Vector3.zero, false)
             end)
         end
-        if ConfigManager and ConfigManager.ScheduleSave then
+        if Config.AutoSaveConfig ~= false and ConfigManager and type(ConfigManager.Save) == "function" then
+            pcall(ConfigManager.Save)
+        elseif ConfigManager and ConfigManager.ScheduleSave then
             ConfigManager.ScheduleSave(0.05)
         end
         if not silent then
@@ -35155,6 +35688,9 @@ do
         Callback = function(val)
             Config.AutoMine = val
             if val then
+                if RaidEngine and type(RaidEngine.PauseMultiActivityForManualOverride) == "function" then
+                    RaidEngine.PauseMultiActivityForManualOverride("Auto Mine")
+                end
                 if Config.AutoMobFarm then
                     Config.AutoMobFarm = false
                     State.TargetMob = nil
@@ -35290,7 +35826,7 @@ do
         end
     })
 
-    MainSection:Toggle({
+    State.RegisterAutomationToggle("PrioritizeCometRocks", MainSection:Toggle({
         Title = "Prioritize Comet Star Event Rocks",
         Desc = "Interrupts Auto Mine / Auto Combat to mine fallen Comet Star event rocks (Galaxite / Star Dust), then resumes",
         Value = Config.PrioritizeCometRocks,
@@ -35305,7 +35841,7 @@ do
                 NavEngine.CachedRock = nil
             end
         end
-    })
+    }))
 
     MainSection:Dropdown({
         Title = "Target Mining Zones",
@@ -36005,11 +36541,16 @@ do
         Callback = function(val) Config.AutoClaimForged = val end
     })
 
-    MinigamesSection:Toggle({
+    ForgeEngine._SmeltClaimToggle = MinigamesSection:Toggle({
         Title = "Auto Claim Completed Smelts",
         Desc = "Automatically claims finished smelts (always active during Auto Forge)",
         Value = Config.AutoClaimSmelt,
-        Callback = function(val) Config.AutoClaimSmelt = val end
+        Callback = function(val)
+            Config.AutoClaimSmelt = val
+            if CraftEngine and CraftEngine._CraftClaimToggle and CraftEngine._CraftClaimToggle.SetValue then
+                pcall(function() CraftEngine._CraftClaimToggle:SetValue(val, true) end)
+            end
+        end
     })
     end
 
@@ -36110,12 +36651,15 @@ do
             Desc = "Shows live Craft slots (usually 2 unlocked free slots)"
         })
 
-        CraftSlotSection:Toggle({
+        CraftEngine._CraftClaimToggle = CraftSlotSection:Toggle({
             Title = "Auto Claim Completed Crafts",
             Desc = "Automatically claims crafts the exact second their timer finishes (event + timer driven)",
             Value = Config.AutoClaimSmelt,
             Callback = function(val)
                 Config.AutoClaimSmelt = val
+                if ForgeEngine and ForgeEngine._SmeltClaimToggle and ForgeEngine._SmeltClaimToggle.SetValue then
+                    pcall(function() ForgeEngine._SmeltClaimToggle:SetValue(val, true) end)
+                end
                 if val then
                     pcall(CraftEngine.ScheduleCompletionClaim)
                 end
@@ -36800,6 +37344,9 @@ do
         Callback = function(val)
             Config.AutoMobFarm = val
             if val then
+                if RaidEngine and type(RaidEngine.PauseMultiActivityForManualOverride) == "function" then
+                    RaidEngine.PauseMultiActivityForManualOverride("Auto Mob Farm")
+                end
                 if RaidEngine and type(RaidEngine.PauseDungeonForConflict) == "function" then
                     RaidEngine.PauseDungeonForConflict("Auto Mob Farm")
                 end
@@ -37186,6 +37733,9 @@ do
         or "Tower Of Hell"
 
     local function stopAutoRaidClean()
+        if RaidEngine and type(RaidEngine.PauseMultiActivityForManualOverride) == "function" then
+            RaidEngine.PauseMultiActivityForManualOverride("Auto Raid / Abyss")
+        end
         Config.AutoRaid = false
         Config.AutoAsuraToTower = false
         Config.MultiWorldTicketFarm = false
@@ -37209,12 +37759,15 @@ do
         CombatEngine.ActiveSkillName = nil
         CombatEngine.ResetKillWatchdog()
         NavEngine.ActiveGlideId = (NavEngine.ActiveGlideId or 0) + 1
+        pcall(NavEngine.StopNaturalWalk)
         pcall(NavEngine.PreventBossArenaVoidFall)
         pcall(NavEngine.SurfaceIfUnderground)
         pcall(NavEngine.RestoreCharacterPhysics)
         if State.HRP and State.HRP.Anchored then State.HRP.Anchored = false end
         if State.Humanoid then State.Humanoid.AutoRotate = true end
-        if ConfigManager and ConfigManager.ScheduleSave then
+        if Config.AutoSaveConfig ~= false and ConfigManager and type(ConfigManager.Save) == "function" then
+            pcall(ConfigManager.Save)
+        elseif ConfigManager and ConfigManager.ScheduleSave then
             ConfigManager.ScheduleSave(0.05)
         end
     end
@@ -37245,6 +37798,9 @@ do
         IgnoreConfig = true,
         Callback = function(val)
             if val then
+                if RaidEngine and type(RaidEngine.PauseMultiActivityForManualOverride) == "function" then
+                    RaidEngine.PauseMultiActivityForManualOverride("Auto Abyss")
+                end
                 if RaidEngine and type(RaidEngine.PauseDungeonForConflict) == "function" then
                     RaidEngine.PauseDungeonForConflict("Auto Abyss")
                 end
@@ -37637,6 +38193,9 @@ do
         IgnoreConfig = true,
         Callback = function(val)
             if val then
+                if RaidEngine and type(RaidEngine.PauseMultiActivityForManualOverride) == "function" then
+                    RaidEngine.PauseMultiActivityForManualOverride("Auto Raid")
+                end
                 if RaidEngine and type(RaidEngine.PauseDungeonForConflict) == "function" then
                     RaidEngine.PauseDungeonForConflict("Auto Raid")
                 end
@@ -37775,6 +38334,7 @@ do
             if ConfigManager and ConfigManager.ScheduleSave then ConfigManager.ScheduleSave(0.2) end
         end
     })
+    RaidEngine._RaidAutoEnterToggle = raidAutoEnterToggle
 
     RaidEngine._RaidReviveToggle = RaidLeft:Toggle({
         Title = "Auto Revive When Downed",
@@ -37804,7 +38364,7 @@ do
         end
     })
 
-    RaidLeft:Toggle({
+    RaidEngine._GuildAutoLeaveToggle = RaidLeft:Toggle({
         Title = "Auto Leave Guild Island After Boss Kill",
         Desc = "Automatically leaves Guild Island once the Guild Boss is defeated & chest is claimed",
         Value = Config.GuildBossAutoLeaveAfterKill,
@@ -37842,6 +38402,9 @@ do
         IgnoreConfig = true,
         Callback = function(val)
             Config.AutoAsuraToTower = val
+            if RaidEngine and type(RaidEngine.PauseMultiActivityForManualOverride) == "function" then
+                RaidEngine.PauseMultiActivityForManualOverride("Asura -> Tower")
+            end
             if not val then
                 if not Config.MultiWorldTicketFarm then
                     Config.AutoAsuraTowerSpending = false
@@ -37888,6 +38451,9 @@ do
         IgnoreConfig = true,
         Callback = function(val)
             Config.MultiWorldTicketFarm = val
+            if RaidEngine and type(RaidEngine.PauseMultiActivityForManualOverride) == "function" then
+                RaidEngine.PauseMultiActivityForManualOverride("Multi-World Ticket Farm")
+            end
             if not val then
                 RaidEngine.LastWorldHopAt = 0
                 if not Config.AutoAsuraToTower then
@@ -38988,6 +39554,9 @@ do
         IgnoreConfig = true,
         Callback = function(val)
             Config.AutoDungeon = (val == true)
+            if RaidEngine and type(RaidEngine.PauseMultiActivityForManualOverride) == "function" then
+                RaidEngine.PauseMultiActivityForManualOverride("Auto Dungeon")
+            end
             if val then
                 local paused = {}
                 if Config.AutoMine then
@@ -39065,9 +39634,7 @@ do
                     State.Humanoid.AutoRotate = true
                     pcall(function() State.Humanoid:Move(Vector3.zero, false) end)
                 end
-                if RaidEngine.MatchmakingState and RaidEngine.MatchmakingState.Mode == "Searching" and Remotes.MatchmakingCancel then
-                    pcall(function() Remotes.MatchmakingCancel:InvokeServer() end)
-                end
+                pcall(RaidEngine.CancelMatchmakingIfActive)
                 if Config.AutoSaveConfig ~= false and ConfigManager and type(ConfigManager.Save) == "function" then
                     pcall(ConfigManager.Save)
                 end
@@ -39150,7 +39717,7 @@ do
         end
     })
 
-    DungeonLeft:Toggle({
+    RaidEngine._DungeonAutoEnterToggle = DungeonLeft:Toggle({
         Title = "Auto Find Match & Accept",
         Desc = "Automatically queues Eclipse Temple Matchmaking (selected Squad Size & Tier) and accepts when found",
         Value = Config.DungeonAutoEnterLobby ~= false,
@@ -39859,6 +40426,7 @@ do
                     CombatEngine.ActiveSkillName = nil
                     CombatEngine.ResetKillWatchdog()
                     NavEngine.ActiveGlideId = (NavEngine.ActiveGlideId or 0) + 1
+                    pcall(NavEngine.StopNaturalWalk)
                     pcall(NavEngine.SurfaceIfUnderground, 120)
                     pcall(NavEngine.RestoreCharacterPhysics)
                     if State.HRP and State.HRP.Anchored then State.HRP.Anchored = false end
@@ -40903,7 +41471,7 @@ do
 
     local PotionUseSection = SubShop:Section({ Title = "Auto Use Potions", Side = "Right" })
 
-    PotionUseSection:Toggle({
+    State.RegisterAutomationToggle("AutoUsePotions", PotionUseSection:Toggle({
         Title = "Auto Use Potions",
         Desc = "Auto-drinks & stacks selected potions (Combat Health & Damage Potions in Abyss / Raid run independently so you can keep Luck/Miner set here)",
         Value = Config.AutoUsePotions,
@@ -40914,7 +41482,7 @@ do
                 task.spawn(PotionEngine.CheckOnAutoMineStart)
             end
         end
-    })
+    }))
 
     PotionEngine.UseDropdown = PotionUseSection:Dropdown({
         Title = "Potions To Use",
@@ -41614,7 +42182,7 @@ do
         })
         pcall(QuestEngine.UpdateSummaryUI)
 
-        QuestObjSec:Toggle({
+        State.RegisterAutomationToggle("AutoDoQuestObjectives", QuestObjSec:Toggle({
             Title = "Auto-Do Active Quest Objectives (Mine / Kill)",
             Desc = "Automatically steers Auto Mine rock targets or Auto Mob Farm targets toward your active quest objectives on this island",
             Value = Config.AutoDoQuestObjectives,
@@ -41626,7 +42194,7 @@ do
                     QuestEngine.RestoreSavedTargets(nil)
                 end
             end
-        })
+        }))
 
         QuestObjSec:Dropdown({
             Title = "Objective Priority",
@@ -42120,6 +42688,7 @@ _G.__TheForge_Cleanup = function()
     if RaidEngine.DungeonAboveFailCount then table.clear(RaidEngine.DungeonAboveFailCount) end
     if RaidEngine.DungeonGroundFailCount then table.clear(RaidEngine.DungeonGroundFailCount) end
     if RaidEngine.DungeonPromptSkipUntil then table.clear(RaidEngine.DungeonPromptSkipUntil) end
+    if RaidEngine.LionLastMove then table.clear(RaidEngine.LionLastMove) end
     RaidEngine.DungeonObjWindowUntil = 0
     RaidEngine.DungeonClearStartAt = nil
     RaidEngine.DungeonSuppressAttack = false
