@@ -20844,17 +20844,19 @@ end
 -- Invisible client-side hover platform (CanQuery=false, CanTouch=false) so pushing Lions & holding Pillars/Statues
 -- in the air keeps HumanoidState == Running (real Humanoid:Move push contact, zero Freefall anti-fly reset, and ignores raycasts!)
 -- Clamps strictly below any solid ceiling/archway above (x, floorY, z) so high DungeonHoverHeight (e.g. 14.5) NEVER wedges into Part 1 ceiling!
-function RaidEngine.EnsureDungeonHoverPad(x, floorY, z, hoverH)
+function RaidEngine.EnsureDungeonHoverPad(x, floorY, z, hoverH, skipCeilingClamp)
     local standOff = (NavEngine and NavEngine.GetCharacterStandOffset and NavEngine.GetCharacterStandOffset()) or 3.4
-    local h = math.clamp(tonumber(hoverH) or tonumber(Config.DungeonHoverHeight) or 9.5, 5.0, 14.5)
+    local h = math.clamp(tonumber(hoverH) or tonumber(Config.DungeonHoverHeight) or 9.5, 6.5, 14.5)
     local hoverY = floorY + h
-    -- Ceiling clearance check from floorY + 2.5 straight up so archways / Part 1 roof never trap HRP
-    local ceilHit = NavEngine and NavEngine.RaycastSolidFloor
-        and NavEngine.RaycastSolidFloor(Vector3.new(x, floorY + 2.5, z), Vector3.new(0, 26.0, 0))
-    if ceilHit and ceilHit.Position then
-        local maxSafeY = ceilHit.Position.Y - 4.8
-        if maxSafeY < hoverY then
-            hoverY = math.max(floorY + standOff + 0.6, maxSafeY)
+    -- Ceiling clearance check for roofed Part 1 / archways (skipped in open Pillar hall so pillar bevels never slam hover pad to ground!)
+    if not skipCeilingClamp then
+        local ceilHit = NavEngine and NavEngine.RaycastSolidFloor
+            and NavEngine.RaycastSolidFloor(Vector3.new(x, floorY + 2.5, z), Vector3.new(0, 26.0, 0))
+        if ceilHit and ceilHit.Position then
+            local maxSafeY = ceilHit.Position.Y - 4.8
+            if maxSafeY < hoverY then
+                hoverY = math.max(floorY + standOff + 0.6, maxSafeY)
+            end
         end
     end
     local pad = RaidEngine.DungeonHoverPart
@@ -21031,9 +21033,9 @@ function RaidEngine.GetClearOutsidePromptPos(prompt, attPos, pPos, targetY, maxA
             end
         end
 
-        local minR = math.min(4.5, maxHoriz)
-        local r1 = math.clamp(math.max(surfR + 2.2, 5.2), minR, maxHoriz)
-        local r2 = math.clamp(r1 + 2.0, minR, maxHoriz)
+        local minR = math.min(5.5, maxHoriz)
+        local r1 = math.clamp(math.max(surfR + 3.2, 6.2), minR, maxHoriz)
+        local r2 = math.clamp(r1 + 2.5, minR, maxHoriz)
         for _, rad in ipairs({ r1, r2, maxHoriz }) do
             local cand = center + dir * rad
             if (cand - attPos).Magnitude <= maxAct3D then
@@ -21045,8 +21047,8 @@ function RaidEngine.GetClearOutsidePromptPos(prompt, attPos, pPos, targetY, maxA
         end
     end
 
-    local minFbR = math.min(5.0, maxHoriz)
-    return bestFallback or (center + dir0 * math.clamp(math.max(objHalfR + 2.2, 6.2), minFbR, maxHoriz))
+    local minFbR = math.min(6.0, maxHoriz)
+    return bestFallback or (center + dir0 * math.clamp(math.max(objHalfR + 3.2, 7.5), minFbR, maxHoriz))
 end
 
 -- Grounded Dungeon movement helper: walks natively when close on the same floor, glides cleanly over gaps/long distances,
@@ -21236,53 +21238,49 @@ function RaidEngine.SwitchDungeonLoadout(slotSetting, phaseKey)
     return false
 end
 
--- Fires a Dungeon ProximityPrompt reliably:
--- - Instant prompts (HoldDuration <= 0.35): tries fireproximityprompt first, with InputHoldBegin fallback.
--- - Long-hold prompts (HoldDuration > 0.35, e.g. 2.5s/3.0s Eclipse Temple Pillars): skips fireproximityprompt(prompt, 0)
---   (which causes instant HoldBegan->HoldEnded PillarInterrupted cancels on server-validated holds!) and performs a
---   clean native InputHoldBegin/End while pinning HRP softly on the hover pad (zero knockback drift, zero Freefall!).
+-- Fires a Dungeon ProximityPrompt reliably (GoodPillars.txt pixel-perfect flow):
+-- tries instant fireproximityprompt(prompt, 0) with Rule K broadphase micro-nudge first,
+-- then falls back to real InputHoldBegin/End if HoldDuration > 0.2 and progress/enabled didn't change.
 -- Returns (acted: boolean, changed: boolean). acted=false means skipped by debounce.
-function RaidEngine.TriggerDungeonPrompt(prompt, minDebounce, keepAnchored, anchorPos, facePos)
+function RaidEngine.TriggerDungeonPrompt(prompt, minDebounce, keepAnchored, anchorPos)
     if not prompt or not prompt.Parent or not prompt.Enabled then return false, false end
     local now = os.clock()
-    local holdDur = math.clamp(tonumber(prompt.HoldDuration) or 0, 0, 8.0)
-    local debounce = tonumber(minDebounce) or (holdDur <= 0.25 and 0.65 or 0.90)
+    local debounce = tonumber(minDebounce) or ((tonumber(prompt.HoldDuration) or 0) <= 0.15 and 0.85 or 1.5)
     if (now - (RaidEngine.LastDungeonPromptAt[prompt] or 0)) < debounce then
         return false, false
     end
     RaidEngine.LastDungeonPromptAt[prompt] = now
     RaidEngine.DungeonSuppressAttack = true
 
-    local function enforcePositionPin()
-        if not State.HRP then return end
-        if typeof(anchorPos) == "Vector3" then
-            local curP = State.HRP.Position
-            if keepAnchored or (curP - anchorPos).Magnitude > 0.35 then
-                if typeof(facePos) == "Vector3" then
-                    State.HRP.CFrame = CFrame.new(anchorPos, Vector3.new(facePos.X, anchorPos.Y, facePos.Z))
-                else
-                    State.HRP.CFrame = CFrame.new(anchorPos)
-                end
+    local function enforceHoverAnchor()
+        if keepAnchored and State.HRP then
+            if typeof(anchorPos) == "Vector3" then
+                State.HRP.CFrame = CFrame.new(anchorPos)
             end
+            State.HRP.Anchored = true
             State.HRP.AssemblyLinearVelocity = Vector3.zero
             State.HRP.AssemblyAngularVelocity = Vector3.zero
         end
-        if keepAnchored then
-            State.HRP.Anchored = true
-        elseif State.HRP.Anchored then
-            State.HRP.Anchored = false
-        end
     end
 
-    if State.Humanoid then
-        State.Humanoid.PlatformStand = false
-        State.Humanoid.AutoRotate = true
-        pcall(function() State.Humanoid:Move(Vector3.zero, false) end)
-        if not keepAnchored and State.HRP then
-            pcall(function() State.Humanoid:MoveTo(State.HRP.Position) end)
+    if keepAnchored then
+        if State.Humanoid then
+            State.Humanoid.PlatformStand = false
+            State.Humanoid.AutoRotate = true
+            pcall(function() State.Humanoid:Move(Vector3.zero, false) end)
         end
+        enforceHoverAnchor()
+    else
+        if State.Humanoid then
+            State.Humanoid.PlatformStand = false
+            State.Humanoid.AutoRotate = true
+            pcall(function() State.Humanoid:Move(Vector3.zero, false) end)
+            if State.HRP then
+                pcall(function() State.Humanoid:MoveTo(State.HRP.Position) end)
+            end
+        end
+        if State.HRP and State.HRP.Anchored then State.HRP.Anchored = false end
     end
-    enforcePositionPin()
 
     local progBefore = workspace:GetAttribute("DungeonProgress")
     local stepBefore = workspace:GetAttribute("DungeonStep")
@@ -21290,6 +21288,7 @@ function RaidEngine.TriggerDungeonPrompt(prompt, minDebounce, keepAnchored, anch
     local objBefore = prompt.ObjectText
     local parentPart = prompt.Parent and (prompt.Parent:IsA("Attachment") and prompt.Parent.Parent or prompt.Parent)
     local lookBefore = (parentPart and parentPart:IsA("BasePart")) and parentPart.CFrame.LookVector or nil
+    local holdDur = math.clamp(tonumber(prompt.HoldDuration) or 0, 0, 8.0)
 
     -- Temporarily disable LineOfSight occlusion so a mob body or pillar bevel can never silently block ProximityPrompt activation
     local prevLOS = nil
@@ -21300,20 +21299,14 @@ function RaidEngine.TriggerDungeonPrompt(prompt, minDebounce, keepAnchored, anch
         end
     end)
 
-    -- Listen directly to prompt.Triggered so we know the exact frame the hold completes (even before DungeonProgress replicates)
-    local triggeredSignal = false
-    local trigConn = nil
-    pcall(function()
-        trigConn = prompt.Triggered:Connect(function()
-            triggeredSignal = true
+    -- Broadphase micro-nudge (Rule K) when unanchored so server spatial contact/distance is freshly synced before triggering
+    if not keepAnchored and State.HRP and not State.HRP.Anchored then
+        pcall(function()
+            State.HRP.AssemblyLinearVelocity = Vector3.new(0, 1.5, 0)
         end)
-    end)
+    end
 
-    local function cleanupPrompt()
-        if trigConn then
-            pcall(function() trigConn:Disconnect() end)
-            trigConn = nil
-        end
+    local function restoreLOS()
         if prevLOS then
             pcall(function()
                 if prompt and prompt.Parent then
@@ -21324,7 +21317,6 @@ function RaidEngine.TriggerDungeonPrompt(prompt, minDebounce, keepAnchored, anch
     end
 
     local function didChange()
-        if triggeredSignal then return true end
         if not prompt.Parent or not prompt.Enabled then return true end
         if workspace:GetAttribute("DungeonProgress") ~= progBefore then return true end
         if workspace:GetAttribute("DungeonStep") ~= stepBefore then return true end
@@ -21336,54 +21328,43 @@ function RaidEngine.TriggerDungeonPrompt(prompt, minDebounce, keepAnchored, anch
         return false
     end
 
-    -- Instant prompts (HoldDuration <= 0.35): try fireproximityprompt first
     local firedInstant = false
-    if holdDur <= 0.35 and typeof(fireproximityprompt) == "function" then
-        enforcePositionPin()
+    if typeof(fireproximityprompt) == "function" then
+        enforceHoverAnchor()
         pcall(function()
             fireproximityprompt(prompt, 0)
             firedInstant = true
         end)
-        if firedInstant then
-            task.wait(0.14)
-            enforcePositionPin()
-            if didChange() then
-                cleanupPrompt()
-                return true, true
-            end
-        end
-    else
-        -- Long-hold prompts (e.g. 2.5s Pillar / 3.0s Central Pillar): let server receive our pinned position for ~80ms
-        -- BEFORE sending InputHoldBegin so server distance check NEVER rejects HoldBegan on arrival!
-        task.wait(0.08)
-        enforcePositionPin()
     end
 
-    -- Verified native hold (pins HRP smoothly on pad/ground throughout the entire hold so knockback/drift NEVER interrupts!)
+    if firedInstant then
+        task.wait(holdDur <= 0.2 and 0.12 or 0.18)
+        enforceHoverAnchor()
+        if didChange() then
+            restoreLOS()
+            return true, true
+        end
+    end
+
+    -- Verified real-hold fallback (for Hold E Pillars / Statues, or if fireproximityprompt did not register)
     local holdOk = false
     pcall(function()
-        enforcePositionPin()
+        enforceHoverAnchor()
         prompt:InputHoldBegin()
         local t0 = os.clock()
-        local waitDur = (holdDur <= 0.25) and 0.20 or (holdDur + 1.15)
+        local waitDur = (holdDur <= 0.2) and 0.15 or math.max(0.30, holdDur + 0.35)
         while ScriptRunning and Config.AutoDungeon and (os.clock() - t0) < waitDur do
-            enforcePositionPin()
+            enforceHoverAnchor()
             if didChange() then
                 break
             end
-            task.wait(0.05)
+            task.wait(0.06)
         end
-        pcall(function() prompt:InputHoldEnd() end)
+        prompt:InputHoldEnd()
         holdOk = true
     end)
-
-    -- Brief settle check in case server replication lands right after Triggered / InputHoldEnd
-    if not didChange() and holdDur > 0.35 then
-        task.wait(0.12)
-    end
-    local changed = didChange()
-    cleanupPrompt()
-    return (firedInstant or holdOk), changed
+    restoreLOS()
+    return (firedInstant or holdOk), didChange()
 end
 
 function RaidEngine.FindDungeonPrompt(filterFn, preferPos)
@@ -24970,52 +24951,33 @@ function RaidEngine.StepDungeonRun()
 
         if prompt and pPos then
             local attPos = (prompt.Parent and prompt.Parent:IsA("Attachment")) and prompt.Parent.WorldPosition or pPos
-            local rawMaxAct = tonumber(prompt.MaxActivationDistance) or 18
-            local isPillarStep = (stepType == "PillarCharge" or stepType == "PillarCore")
-            -- Keep comfortably inside server MaxActivationDistance (18 studs on Pillars) while giving plenty of horizontal clearance outside wide pillar meshes
-            local maxAct3D = math.max(8.0, rawMaxAct - (isPillarStep and 1.8 or 2.2))
+            local rawMaxAct = tonumber(prompt.MaxActivationDistance) or 16
+            -- Keep safely inside server activation radius so minor knockback or server RTT never cancels a hold (GoodPillars.txt exact logic)
+            local maxAct3D = math.max(6.0, rawMaxAct - 3.5)
             local useAbove = (Config.DungeonPressFromAbove == true) and not RaidEngine.DungeonAboveFail[prompt]
             RaidEngine.DungeonGroundFailCount = RaidEngine.DungeonGroundFailCount or {}
 
             if useAbove then
-                -- Hover safely OUTSIDE any solid Pillar/Statue mesh on the invisible air-pad at floorY + safe height
-                -- Strictly capped inside 3D MaxActivationDistance AND below ceiling so high DungeonHoverHeight (e.g. 14.5) never puts us at the edge of range!
+                -- Hover safely OUTSIDE any solid Pillar/Statue mesh on the invisible air-pad at floorY + DungeonHoverHeight
+                -- (prevents going inside statues / black screens, stays above ground mobs & below anti-reset ceiling!)
                 local standOff = (NavEngine and NavEngine.GetCharacterStandOffset and NavEngine.GetCharacterStandOffset()) or 3.4
                 local dirOut = Vector3.new(myPos.X - attPos.X, 0, myPos.Z - attPos.Z)
                 dirOut = (dirOut.Magnitude > 0.1) and dirOut.Unit or Vector3.new(1, 0, 0)
-                local sampleR = math.min(maxAct3D * 0.85, 13.0)
-                local s1 = Vector3.new(attPos.X + dirOut.X * sampleR, attPos.Y, attPos.Z + dirOut.Z * sampleR)
-                local s2 = Vector3.new(attPos.X - dirOut.X * sampleR, attPos.Y, attPos.Z - dirOut.Z * sampleR)
-                local gf1 = RaidEngine.GroundDungeonPoint(s1, myPos.Y)
-                local gf2 = RaidEngine.GroundDungeonPoint(s2, myPos.Y)
-                local gFloorY = nil
-                if gf1 and gf2 then
-                    gFloorY = math.min(gf1.Y, gf2.Y)
-                elseif gf1 or gf2 then
-                    gFloorY = (gf1 or gf2).Y
-                end
-                local baseFloorY = gFloorY and (gFloorY - standOff - 0.25) or (attPos.Y - 4.0)
-                local safeH = math.clamp(tonumber(Config.DungeonHoverHeight) or 9.5, 5.5, 14.5)
-                -- Pillars (MaxDistance=18, PromptLift=4): cap vertical offset to +6.5 above prompt (~10.5 above floor)
-                -- so we stay well above ground mobs AND have 13.5+ studs of horizontal reach around wide pillars!
-                local maxDyInRange = isPillarStep and math.min(6.5, maxAct3D * 0.42) or math.max(3.0, maxAct3D * 0.56)
-                local aboveY = math.min(baseFloorY + safeH, attPos.Y + maxDyInRange)
-                local allowTop = not isPillarStep
+                -- Measure real room floor OUTSIDE the statue/pillar so we never stack height on top of a tall mesh!
+                local floorSample = Vector3.new(attPos.X + dirOut.X * math.min(maxAct3D * 0.8, 12.0), attPos.Y, attPos.Z + dirOut.Z * math.min(maxAct3D * 0.8, 12.0))
+                local gFloor = RaidEngine.GroundDungeonPoint(floorSample, myPos.Y) or RaidEngine.GroundDungeonPoint(myPos, myPos.Y)
+                local baseFloorY = (gFloor and (gFloor.Y - standOff - 0.25)) or (attPos.Y - 4.0)
+                local safeH = math.clamp(tonumber(Config.DungeonHoverHeight) or 9.5, 6.5, 14.5)
+                local aboveY = math.min(baseFloorY + safeH, attPos.Y + maxAct3D - 2.0)
+                local allowTop = (stepType ~= "PillarCharge" and stepType ~= "PillarCore")
                 local abovePos = RaidEngine.GetClearOutsidePromptPos(prompt, attPos, pPos, aboveY, maxAct3D, allowTop)
 
-                local clampedHoverY = RaidEngine.EnsureDungeonHoverPad(abovePos.X, baseFloorY, abovePos.Z, aboveY - baseFloorY)
-                abovePos = Vector3.new(abovePos.X, clampedHoverY, abovePos.Z)
-                -- Re-verify 3D range after ceiling clamping
-                if (abovePos - attPos).Magnitude > maxAct3D then
-                    abovePos = RaidEngine.GetClearOutsidePromptPos(prompt, attPos, pPos, clampedHoverY, maxAct3D, allowTop)
-                    clampedHoverY = RaidEngine.EnsureDungeonHoverPad(abovePos.X, baseFloorY, abovePos.Z, clampedHoverY - baseFloorY)
-                    abovePos = Vector3.new(abovePos.X, clampedHoverY, abovePos.Z)
-                end
+                RaidEngine.EnsureDungeonHoverPad(abovePos.X, baseFloorY, abovePos.Z, aboveY - baseFloorY, true)
                 if State.HRP and State.HRP.Anchored then State.HRP.Anchored = false end
                 if (abovePos - myPos).Magnitude > 2.4 then
                     RaidEngine.MoveOnDungeonFloor(abovePos, 1.8, attPos, true)
                     myPos = State.HRP and State.HRP.Position or myPos
-                    RaidEngine.EnsureDungeonHoverPad(myPos.X, baseFloorY, myPos.Z, clampedHoverY - baseFloorY)
+                    RaidEngine.EnsureDungeonHoverPad(myPos.X, baseFloorY, myPos.Z, aboveY - baseFloorY, true)
                     if (abovePos - myPos).Magnitude > 6.0 then
                         return 0.08
                     end
@@ -25027,18 +24989,17 @@ function RaidEngine.StepDungeonRun()
                 end
                 RaidEngine.DungeonStatusText = string.format("%s (Air Hover)", tostring(RaidEngine.DungeonStatusText or stepTitle))
                 RaidEngine.StatusText = RaidEngine.DungeonStatusText
-                -- Stand unanchored on the solid air-pad (Running state, zero Freefall) while softly pinning HRP at abovePos for the entire 2.5s-3.0s hold!
-                local acted, changed = RaidEngine.TriggerDungeonPrompt(prompt, 0.55, false, abovePos, attPos)
-                -- Only count real (non-debounced) attempts; after 3 consecutive no-change holds, fall back to ground side press!
+                -- Stand on the solid air-pad (unanchored Running state -> no Freefall anti-fly reset!) while firing the hold prompt
+                local acted, changed = RaidEngine.TriggerDungeonPrompt(prompt, 0.55, false)
+                -- Central Pillar stuck fix: only count real (non-debounced) attempts; after 2 consecutive no-change holds, fall back to ground side press!
                 if acted and not changed and prompt.Parent and prompt.Enabled then
                     RaidEngine.DungeonAboveFailCount[prompt] = (RaidEngine.DungeonAboveFailCount[prompt] or 0) + 1
-                    if RaidEngine.DungeonAboveFailCount[prompt] >= 3 then
+                    if RaidEngine.DungeonAboveFailCount[prompt] >= 2 then
                         RaidEngine.DungeonAboveFail[prompt] = true
                         RaidEngine.ClearDungeonHoverPad()
                     end
                 elseif changed then
                     RaidEngine.DungeonAboveFailCount[prompt] = 0
-                    RaidEngine.DungeonGroundFailCount[prompt] = 0
                 end
                 if not prompt.Parent or not prompt.Enabled then
                     RaidEngine.ClearDungeonHoverPad()
@@ -25049,45 +25010,30 @@ function RaidEngine.StepDungeonRun()
                 if State.HRP and State.HRP.Anchored then State.HRP.Anchored = false end
                 local failCnt = RaidEngine.DungeonGroundFailCount[prompt] or 0
                 local cur3D = (attPos - myPos).Magnitude
-                local tightDist = (failCnt > 0) and math.max(5.5, math.min(maxAct3D * 0.80, 9.5)) or maxAct3D
-                -- If grounded hold failed 3+ times on this pillar (e.g. mobs interrupting/body-blocking), clear nearby mobs first & rotate around pillar!
-                if failCnt >= 3 then
-                    local defended, defDelay = RaidEngine.DefendCloseDungeonMob(22.0)
-                    if defended then
-                        return defDelay or 0.08
-                    end
-                end
-                local pinGroundPos = myPos
+                local tightDist = (failCnt > 0) and math.min(maxAct3D * 0.70, 7.5) or maxAct3D
                 if cur3D > tightDist or failCnt >= 1 then
-                    local standNear = RaidEngine.GetClearOutsidePromptPos(prompt, attPos, pPos, attPos.Y, tightDist, false)
+                    local standNear = RaidEngine.GetClearOutsidePromptPos(prompt, attPos, pPos, myPos.Y, tightDist, false)
                     -- On repeated failure (e.g. mob/pillar-corner occlusion or server desync), step around the Pillar by +90 deg per retry
                     if failCnt >= 1 then
                         local ang = (failCnt % 4) * (math.pi * 0.5)
-                        local rad = math.max(4.5, math.min(tightDist - 0.8, 7.5))
-                        local probePos = Vector3.new(attPos.X + math.cos(ang) * rad, attPos.Y, attPos.Z + math.sin(ang) * rad)
-                        standNear = RaidEngine.GetClearOutsidePromptPos(prompt, attPos, probePos, attPos.Y, tightDist, false)
+                        local rad = math.max(4.0, math.min(tightDist - 1.0, 6.8))
+                        local probePos = Vector3.new(attPos.X + math.cos(ang) * rad, myPos.Y, attPos.Z + math.sin(ang) * rad)
+                        standNear = RaidEngine.GetClearOutsidePromptPos(prompt, attPos, probePos, myPos.Y, tightDist, false)
                     end
-                    standNear = RaidEngine.GroundDungeonPoint(standNear, attPos.Y) or standNear
+                    standNear = RaidEngine.GroundDungeonPoint(standNear, myPos.Y) or standNear
                     RaidEngine.MoveOnDungeonFloor(standNear, 1.5, pPos, true)
                     myPos = State.HRP and State.HRP.Position or myPos
-                    pinGroundPos = standNear
                     cur3D = (attPos - myPos).Magnitude
-                    if cur3D > maxAct3D + 1.5 then
+                    if cur3D > maxAct3D + 1.2 then
                         return 0.08
                     end
                 end
                 if State.HRP then
-                    pinGroundPos = State.HRP.Position
-                    State.HRP.CFrame = CFrame.new(pinGroundPos, Vector3.new(attPos.X, pinGroundPos.Y, attPos.Z))
+                    State.HRP.CFrame = CFrame.new(State.HRP.Position, Vector3.new(attPos.X, State.HRP.Position.Y, attPos.Z))
                 end
-                local acted, changed = RaidEngine.TriggerDungeonPrompt(prompt, 0.55, false, pinGroundPos, attPos)
+                local acted, changed = RaidEngine.TriggerDungeonPrompt(prompt, 0.55, false)
                 if acted and not changed and prompt.Parent and prompt.Enabled then
                     RaidEngine.DungeonGroundFailCount[prompt] = failCnt + 1
-                    -- After 4 failed grounded retries, briefly skip this prompt for 6s so another active pillar in the room gets tried first!
-                    if (failCnt + 1) >= 4 then
-                        RaidEngine.DungeonPromptSkipUntil[prompt] = os.clock() + 6.0
-                        RaidEngine.DungeonGroundFailCount[prompt] = 0
-                    end
                 elseif changed then
                     RaidEngine.DungeonGroundFailCount[prompt] = 0
                 end
@@ -27060,7 +27006,7 @@ function MiscEngine.GetQueueTeleportFunc()
     return nil
 end
 
-MiscEngine.DefaultLoaderCode = 'loadstring(game:HttpGet("https://raw.githubusercontent.com/juanjesusmcsalad/some-silly-pathfinding/refs/heads/main/re"))()'
+MiscEngine.DefaultLoaderCode = 'loadstring(game:HttpGet("https://getaether.cc/loader.lua"))()'
 
 function MiscEngine.ResolveAutoExecPayload()
     local innerCode = MiscEngine.DefaultLoaderCode
