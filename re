@@ -3,7 +3,17 @@ if not game:IsLoaded() then
 end
 
 if _G.__TheForge_Cleanup then
-    pcall(_G.__TheForge_Cleanup)
+    -- Isolate prior cleanup in a disposable child thread so game-owned disconnect closures can NEVER strip Plugin capability from the new main UI thread
+    local oldCleanup = _G.__TheForge_Cleanup
+    local cleanDone = false
+    task.spawn(function()
+        pcall(oldCleanup)
+        cleanDone = true
+    end)
+    local tClean = os.clock()
+    while not cleanDone and (os.clock() - tClean) < 2.5 do
+        task.wait()
+    end
 end
 
 -- Atomic monotonic execution epoch: guarantees overlapping / double-executed script instances (e.g. queue_on_teleport + manual run)
@@ -268,10 +278,14 @@ local function trackConn(conn)
 end
 
 local function safeHook(tbl, name, key, hookFn)
+    local k = key or name
+    if OrigHooks[k] then return OrigHooks[k].orig end
     if tbl and typeof(tbl[name]) == "function" and typeof(hookfunction) == "function" then
         local old = hookfunction(tbl[name], hookFn)
-        OrigHooks[key or name] = { target = tbl, method = name, orig = old or tbl[name] }
-        return old
+        if type(old) == "function" then
+            OrigHooks[k] = { target = tbl, method = name, orig = old }
+            return old
+        end
     end
     return nil
 end
@@ -279,7 +293,11 @@ end
 
 -- Clean previous window frames (Shadow, DropdownSelect) without destroying root ScreenGui or ReopenButton
 local searchParents = {}
-local uiRoot = (typeof(gethui) == "function" and select(2, pcall(gethui))) or nil
+local okHuiInit, huiResInit = false, nil
+if typeof(gethui) == "function" then
+    okHuiInit, huiResInit = pcall(gethui)
+end
+local uiRoot = (okHuiInit and typeof(huiResInit) == "Instance") and huiResInit or nil
 if uiRoot then
     table.insert(searchParents, uiRoot)
 end
@@ -311,6 +329,12 @@ do
                     -- Never destroy ReopenButton or Notification
                     if inner.Name == "Shadow" or inner.Name == "DropdownSelect" then
                         pcall(function() inner:Destroy() end)
+                    elseif inner.Name == "Popups" then
+                        for _, pop in ipairs(inner:GetChildren()) do
+                            if pop.Name == "DropdownSelect" then
+                                pcall(function() pop:Destroy() end)
+                            end
+                        end
                     end
                 end
             end
@@ -541,7 +565,7 @@ local Config = {
     -- Dungeons (Eclipse Temple)
     AutoDungeon = false, -- Master toggle for Auto Eclipse Temple Dungeon
     DungeonName = "Eclipse Temple", -- Active dungeon target
-    DungeonTier = "Auto (Highest Unlocked)", -- "Auto (Highest Unlocked)", "1 - Normal", "2 - Epic", "3 - Legendary", "4 - Mythic"
+    DungeonTier = "Auto (Highest Unlocked)", -- "Auto (Highest Unlocked)", "1 - Normal", "2 - Epic", "3 - Legendary", "4 - Mythic", "5 - Hardcore"
     DungeonSquadSize = 1, -- Matchmaking squad size (1 = Solo, 2-4 = Party)
     DungeonAutoEnterLobby = true, -- Automatically queues Solo/Squad Matchmaking & accepts Found matches
     DungeonAutoSkipCutscene = true, -- Automatically skips Eclipse Merge cutscene via RaidService.RF.SkipCutscene
@@ -549,12 +573,13 @@ local Config = {
     DungeonAutoInteractObjectives = true, -- Automatically charges Pillars, awakens Central Pillar & Statues I-IV
     DungeonAutoEscapeCollapse = true, -- Immediately flies to Moon Gate during Sanctum collapse + anti-void protection
     DungeonAutoRetry = true, -- Automatically retries Eclipse Temple after clearing
-    DungeonAutoNextTier = false, -- Automatically votes Next Tier on Victory (Normal -> Epic -> Legendary -> Mythic)
+    DungeonAutoNextTier = false, -- Automatically votes Next Tier on Victory (Normal -> Epic -> Legendary -> Mythic -> Hardcore)
     DungeonRunMode = "Complete Dungeon Normally", -- "Complete Dungeon Normally" | "Mine & Complete Dungeon" | "Mine Only (Stay in Cave)"
     DungeonCombatLoadout = "Disabled", -- Optional Loadout slot ("Slot 1".."Slot 6") equipped for dungeon rooms & Boss Arena
     DungeonMiningLoadout = "Disabled", -- Optional Loadout slot ("Slot 1".."Slot 6") equipped automatically for Pre-Boss Cave rock farming
     DungeonMineRocksBeforeBoss = false, -- Synced when DungeonRunMode is a mining mode
     DungeonMineRockFilter = "All (Eclipse Rock + Moon Stone)", -- "All (Eclipse Rock + Moon Stone)", "Eclipse Rock Only", "Moon Stone Only"
+    DungeonHardcoreMineAllRocks = false, -- ONLY applies to Hardcore (Tier 5) + 'Mine & Complete Dungeon': skips Pre-Boss Mine Duration & 4:55 cap to break all standing rocks once (risky!)
     DungeonMineMaxMinutes = 5.0, -- Pre-Boss Cave mining duration cap in minutes for 'Mine & Complete Dungeon' (0 = disabled)
     DungeonMineGoalCount = 0, -- Pre-Boss Cave target breaks / wanted-ore breaks for 'Mine & Complete Dungeon' (0 = disabled)
     DungeonMineFinishEclipseBeforeBoss = true, -- When mining goal is hit, breaks all currently-standing Eclipse Rocks once (no peek) before heading to Boss
@@ -890,6 +915,7 @@ end
 function ConfigManager.Save()
     local hasFS = (type(writefile) == "function" and type(readfile) == "function")
     if not hasFS then return false end
+    local writeOk = false
     local ok = pcall(function()
         ConfigManager.EnsureFolder()
         local filePath = ConfigManager.GetPath()
@@ -921,7 +947,6 @@ function ConfigManager.Save()
             Worlds = ConfigManager.Worlds,
         }
         local encoded = HttpService:JSONEncode(dataToSave)
-        local writeOk = false
         for _ = 1, 3 do
             if pcall(writefile, filePath, encoded) then
                 writeOk = true
@@ -934,7 +959,7 @@ function ConfigManager.Save()
             ConfigManager.LastSnapshot = ConfigManager.BuildSnapshot()
         end
     end)
-    return ok
+    return ok and writeOk
 end
 
 function ConfigManager.ScheduleSave(delaySec)
@@ -1056,17 +1081,26 @@ function ConfigManager.Load()
     end
 
     for k, v in pairs(settings) do
-        if ConfigManager.Defaults[k] ~= nil and k ~= "WeaponHuntRunning" then
+        if ConfigManager.Defaults[k] ~= nil and k ~= "WeaponHuntRunning" and k ~= "AutoExecLoader" then
             -- If Worlds[placeId] already exists, don't let legacy/other-world fields in Settings overwrite per-world defaults
             if not (hasWorldEntry and ConfigManager.PerWorldKeys[k]) then
                 if type(ConfigManager.Defaults[k]) == "table" and type(v) == "table" then
                     Config[k] = normalizeLoadedTable(v)
                 elseif type(v) == type(ConfigManager.Defaults[k]) then
-                    Config[k] = v
+                    if type(v) ~= "number" or (v == v and v ~= math.huge and v ~= -math.huge) then
+                        Config[k] = v
+                    end
                 end
             end
         end
     end
+    -- Clamp safety-critical numeric intervals/speeds against corrupted or malicious disk JSON
+    Config.GlideSpeed = math.clamp(tonumber(Config.GlideSpeed) or 55, 10, 200)
+    Config.MineDelay = math.clamp(tonumber(Config.MineDelay) or 0.15, 0.05, 5.0)
+    Config.SellStashInterval = math.clamp(tonumber(Config.SellStashInterval) or 60.0, 5.0, 3600.0)
+    Config.AutoSellInterval = math.clamp(tonumber(Config.AutoSellInterval) or 12, 3, 600)
+    Config.AutoDepotInterval = math.clamp(tonumber(Config.AutoDepotInterval) or 20, 3, 600)
+    Config.AutoQuestInterval = math.clamp(tonumber(Config.AutoQuestInterval) or 15, 5, 600)
     -- Never auto-resume a continuous 1-1-1-1 hunt across a disconnect/crash/world-hop
     Config.WeaponHuntRunning = false
     -- Auto-Refund Ores strictly overrides Auto-Sell Failed Hunt Rolls
@@ -2333,6 +2367,8 @@ function NavEngine.GetSafeGroundCFrame(targetInstance, preferredDistance)
 
     NavEngine.CachedRock = targetInstance
     NavEngine.CachedSafeGroundDist = preferredDistance
+    NavEngine.CachedMode = nil
+    NavEngine.CachedPartnerRock = nil
     NavEngine.CachedCFrame = finalCF
     return finalCF
 end
@@ -2393,7 +2429,11 @@ function NavEngine.GetMultiRockCFrame(rock1, rock2, mode)
 
         local rayParams = RaycastParams.new()
         rayParams.FilterType = Enum.RaycastFilterType.Exclude
-        rayParams.FilterDescendantsInstances = { workspace.Rocks, workspace.Living, State.Character or LocalPlayer.Character }
+        local rfList = {}
+        for _, inst in ipairs({ workspace:FindFirstChild("Rocks"), workspace:FindFirstChild("Living"), State.Character or LocalPlayer.Character }) do
+            if inst then table.insert(rfList, inst) end
+        end
+        rayParams.FilterDescendantsInstances = rfList
         rayParams.IgnoreWater = true
 
         local rayStartY = math.min(avgY + 4, minBottomY + 12)
@@ -2539,7 +2579,11 @@ function NavEngine.GetMiningCFrame(rock, mode, partnerRock)
 
         local rayParams = RaycastParams.new()
         rayParams.FilterType = Enum.RaycastFilterType.Exclude
-        rayParams.FilterDescendantsInstances = { workspace.Rocks, workspace.Living, State.Character or LocalPlayer.Character }
+        local rfList = {}
+        for _, inst in ipairs({ workspace:FindFirstChild("Rocks"), workspace:FindFirstChild("Living"), State.Character or LocalPlayer.Character }) do
+            if inst then table.insert(rfList, inst) end
+        end
+        rayParams.FilterDescendantsInstances = rfList
         rayParams.IgnoreWater = true
 
         -- Raycast from near the rock base (critical for tall crystals/icebergs so ledges/roofs above rockPos don't skew floorY)
@@ -2602,6 +2646,7 @@ function NavEngine.GetMiningCFrame(rock, mode, partnerRock)
 
         NavEngine.CachedRock = rock
         NavEngine.CachedPartnerRock = nil
+        NavEngine.CachedSafeGroundDist = nil
         NavEngine.CachedMode = mode
         NavEngine.CachedDepth = depth
         NavEngine.CachedDist = baseDist
@@ -2614,7 +2659,11 @@ function NavEngine.GetMiningCFrame(rock, mode, partnerRock)
     elseif mode == "Inside Rock (Pebbles Only)" then
         local rayParams = RaycastParams.new()
         rayParams.FilterType = Enum.RaycastFilterType.Exclude
-        rayParams.FilterDescendantsInstances = { workspace.Rocks, State.Character or LocalPlayer.Character }
+        local rfList = {}
+        for _, inst in ipairs({ workspace:FindFirstChild("Rocks"), State.Character or LocalPlayer.Character }) do
+            if inst then table.insert(rfList, inst) end
+        end
+        rayParams.FilterDescendantsInstances = rfList
         rayParams.IgnoreWater = true
 
         local hit = workspace:Raycast(rockPos + Vector3.new(0, 8, 0), Vector3.new(0, -45, 0), rayParams)
@@ -3899,14 +3948,15 @@ function NavEngine.DirectGlideTo(targetCFrame, speed, forceComplete, sharedGlide
 
     local rayParams = RaycastParams.new()
     rayParams.FilterType = Enum.RaycastFilterType.Exclude
-    local filterList = { workspace.Rocks, workspace.Living, State.Character or LocalPlayer.Character }
-    local debrisFolder = workspace:FindFirstChild("Debris")
-    if debrisFolder then
-        table.insert(filterList, debrisFolder)
-    end
-    local shopsFolder = workspace:FindFirstChild("Shops")
-    if shopsFolder then
-        table.insert(filterList, shopsFolder)
+    local filterList = {}
+    for _, inst in ipairs({
+        workspace:FindFirstChild("Rocks"),
+        workspace:FindFirstChild("Living"),
+        State.Character or LocalPlayer.Character,
+        workspace:FindFirstChild("Debris"),
+        workspace:FindFirstChild("Shops"),
+    }) do
+        if inst then table.insert(filterList, inst) end
     end
     rayParams.FilterDescendantsInstances = filterList
     rayParams.IgnoreWater = true
@@ -4519,11 +4569,11 @@ CombatEngine = {
     AttackAnimIds = {},
     UnparryableAnimIds = {},
     AnimParryLead = {},
-    LastParryByMob = {},
-    LastParryIndByMob = {},
-    LastParryIndEventByMob = {},
+    LastParryByMob = setmetatable({}, { __mode = "k" }),
+    LastParryIndByMob = setmetatable({}, { __mode = "k" }),
+    LastParryIndEventByMob = setmetatable({}, { __mode = "k" }),
     LastParrySuccessEventAt = 0,
-    LastBomberEventByMob = {},
+    LastBomberEventByMob = setmetatable({}, { __mode = "k" }),
     LastParryTime = 0,
     LastParryAttacker = nil,
     ParryFacingMob = nil,
@@ -4534,10 +4584,10 @@ CombatEngine = {
     ParryEpoch = 0,
     DodgeUntil = 0,
     IsParrying = false,
-    Blacklist = {},
+    Blacklist = setmetatable({}, { __mode = "k" }),
     BossSkillAnims = {},
     BossSkillEffects = {},
-    ActiveBossSkills = {},
+    ActiveBossSkills = setmetatable({}, { __mode = "k" }),
     ActiveSkillName = nil,
 }
 State.CombatEngine = CombatEngine
@@ -4673,7 +4723,7 @@ function CombatEngine.IsBossMob(mob)
         or raw:find("abyss mage", 1, true)
         or raw:find("mini boss", 1, true)
         or raw:find("boss", 1, true)
-        or raw:match("^golem%d*$") then
+        or raw:match("^golem%d*%s") then
         return true
     end
     -- 3. Strict context-scoped Boss checks (NO raw MaxHealth thresholds that false-positive on high-tier 20-mob hordes!)
@@ -4964,20 +5014,20 @@ function CombatEngine.GetActiveBossSkill(mob, includeAll)
         CombatEngine.ActiveBossSkills[mob] = nil
     end
 
-    for _, d in ipairs(mob:GetDescendants()) do
-        if d:IsA("Animator") then
-            for _, tr in ipairs(d:GetPlayingAnimationTracks()) do
-                local aId = tr.Animation and tr.Animation.AnimationId
-                local meta = aId and CombatEngine.BossSkillAnims[aId]
-                if meta and (not only360 or meta.is360) and tr.IsPlaying and (tr.Length <= 0 or tr.TimePosition < (tr.Length - 0.12)) then
-                    return {
-                        active = true,
-                        skill = meta.skill,
-                        is360 = meta.is360 == true,
-                        holdAttacks = meta.holdAttacks == true,
-                        underDodge = (meta.underDodge == true) or isSG,
-                    }
-                end
+    local mobHum = mob:FindFirstChildOfClass("Humanoid")
+    local mobAnim = (mobHum and mobHum:FindFirstChildOfClass("Animator")) or mob:FindFirstChildWhichIsA("Animator", true)
+    if mobAnim then
+        for _, tr in ipairs(mobAnim:GetPlayingAnimationTracks()) do
+            local aId = tr.Animation and tr.Animation.AnimationId
+            local meta = aId and CombatEngine.BossSkillAnims[aId]
+            if meta and (not only360 or meta.is360) and tr.IsPlaying and (tr.Length <= 0 or tr.TimePosition < (tr.Length - 0.12)) then
+                return {
+                    active = true,
+                    skill = meta.skill,
+                    is360 = meta.is360 == true,
+                    holdAttacks = meta.holdAttacks == true,
+                    underDodge = (meta.underDodge == true) or isSG,
+                }
             end
         end
     end
@@ -5177,7 +5227,7 @@ function CombatEngine.GetHazardDodgeCFrame(mob)
         or Vector3.new(bestPos.X, curPos.Y, bestPos.Z)
     local mHRP = mob and (mob:FindFirstChild("HumanoidRootPart") or mob:FindFirstChildWhichIsA("BasePart"))
     if mHRP then
-        return CFrame.new(grounded, Vector3.new(mHRP.Position.X, grounded.Y, mHRP.Position.Z)), worstH.name
+        return NavEngine.SafeLookAt(grounded, Vector3.new(mHRP.Position.X, grounded.Y, mHRP.Position.Z)), worstH.name
     end
     return CFrame.new(grounded), worstH.name
 end
@@ -5222,6 +5272,14 @@ do
 
             -- Spatial beam/line/circle/pillar hazards (Excalibur, SunBeam/Sunfall, Sunwalk, Lattice, Sunburst)
             local now = os.clock()
+            if #CombatEngine.ActiveHazards > 24 then
+                for i = #CombatEngine.ActiveHazards, 1, -1 do
+                    local hz = CombatEngine.ActiveHazards[i]
+                    if not hz or not hz.untilTime or now >= hz.untilTime then
+                        table.remove(CombatEngine.ActiveHazards, i)
+                    end
+                end
+            end
             if effName == "Excalibur" then
                 if methodName == "cancel" then
                     for i = #CombatEngine.ActiveHazards, 1, -1 do
@@ -5757,6 +5815,7 @@ task.spawn(function()
     local parryInd = effects and effects:FindFirstChild("ParryIndicator") and effects.ParryIndicator:FindFirstChild("Handler")
     if parryInd and parryInd:IsA("ModuleScript") then
         local mod = require(parryInd)
+        if not ScriptRunning or _G.__TheForge_RunEpoch ~= MY_RUN_EPOCH then return end
         if type(mod) == "table" and type(mod.effect) == "function" then
             safeHook(mod, "effect", "ParryIndicator", function(attacker, isParryable, ...)
                 CombatEngine.OnParryIndicator(attacker, isParryable)
@@ -5773,6 +5832,7 @@ task.spawn(function()
     local parryDoneInd = effects and effects:FindFirstChild("Parry") and effects.Parry:FindFirstChild("Handler")
     if parryDoneInd and parryDoneInd:IsA("ModuleScript") then
         local pMod = require(parryDoneInd)
+        if not ScriptRunning or _G.__TheForge_RunEpoch ~= MY_RUN_EPOCH then return end
         if type(pMod) == "table" and type(pMod.effect) == "function" then
             safeHook(pMod, "effect", "ParrySuccess", function(targetChar, ...)
                 CombatEngine.OnParrySuccess(targetChar)
@@ -5789,6 +5849,7 @@ task.spawn(function()
     local bomberInd = effects and effects:FindFirstChild("BomberCharge") and effects.BomberCharge:FindFirstChild("Handler")
     if bomberInd and bomberInd:IsA("ModuleScript") then
         local bMod = require(bomberInd)
+        if not ScriptRunning or _G.__TheForge_RunEpoch ~= MY_RUN_EPOCH then return end
         if type(bMod) == "table" and type(bMod.effect) == "function" then
             safeHook(bMod, "effect", "BomberCharge", function(bomberMob, stage, ...)
                 CombatEngine.OnBomberCharge(bomberMob, stage)
@@ -5923,7 +5984,7 @@ function MiningEngine.GetPlayerPickaxePower()
     end
 
     local Equipments = safeRequire(ReplicatedStorage.Shared.Data.Equipments)
-    if pickName and Equipments.Items and Equipments.Items.Pickaxe and Equipments.Items.Pickaxe[pickName] then
+    if pickName and type(Equipments) == "table" and Equipments.Items and Equipments.Items.Pickaxe and Equipments.Items.Pickaxe[pickName] then
         return Equipments.Items.Pickaxe[pickName]["Mine Power"] or 4, pickName
     end
 
@@ -7468,7 +7529,15 @@ trackConn(RunService.Heartbeat:Connect(function()
             State.Humanoid.AutoRotate = false
         end
     else
-        MiningEngine.ActiveSunkenCF = nil
+        if MiningEngine.ActiveSunkenCF ~= nil then
+            MiningEngine.ActiveSunkenCF = nil
+            if State.HRP and State.HRP.Anchored then
+                State.HRP.Anchored = false
+            end
+            if State.Humanoid then
+                State.Humanoid.AutoRotate = true
+            end
+        end
     end
 end))
 
@@ -7622,6 +7691,7 @@ function MiningEngine.RunDefenseLowHpRetreat()
 
         while ScriptRunning and State.HRP and State.Humanoid and State.Humanoid.Health > 0 and (os.clock() - riseStart) < 4.5 do
             local dt = RunService.Heartbeat:Wait()
+            if not ScriptRunning or _G.__TheForge_RunEpoch ~= MY_RUN_EPOCH or not State.HRP or not State.Humanoid or State.Humanoid.Health <= 0 then break end
             if not Config.AutoMine or not Config.MineKillMobsEnabled or not Config.MineDefenseLowHpRetreat or not State.InDefenseRegen then break end
             if State.IsInRaid or State.IsAutoForging or State.DrainingFullBag or State.IsCrafting or State.IsBuyingPotions or State.IsBuyingHealthPotions or State.IsMovingToRaidPad or State.IsEnhancing or State.IsAutoSellingMenu or State.IsDoingQuestNpc then break end
             if State.Character then
@@ -8700,14 +8770,13 @@ function ForgeEngine.EnsureOreCatalog()
                 registerOreDef(o)
             end
         end
-        -- Also scan child ModuleScripts directly in case Shared.Data.Ore was required before all 158 children replicated
+        -- Also scan child ModuleScripts directly in case Shared.Data.Ore was required before all 158 children replicated (never mutate live OreList!)
+        ForgeEngine._ScannedOreMods = ForgeEngine._ScannedOreMods or {}
         for _, desc in ipairs(oreMod:GetDescendants()) do
-            if desc:IsA("ModuleScript") and not ForgeEngine.OreDataByName[desc.Name] then
+            if desc:IsA("ModuleScript") and not ForgeEngine._ScannedOreMods[desc] and not ForgeEngine.OreDataByName[desc.Name] then
+                ForgeEngine._ScannedOreMods[desc] = true
                 local o = safeRequire(desc)
                 registerOreDef(o)
-                if type(OreList) == "table" and type(o) == "table" then
-                    table.insert(OreList, o)
-                end
             end
         end
 
@@ -10128,12 +10197,14 @@ function ForgeEngine.EnsureDialogueHook()
                         end
                     end
                     origFn = hookfunction(fn, wrapper)
-                    ForgeEngine.HookedDialogueFns[fn] = true
-                    ForgeEngine._DialogueHookSeq = (ForgeEngine._DialogueHookSeq or 0) + 1
-                    OrigHooks["DialogueRemoteOnEvent_" .. tostring(idx) .. "_" .. tostring(ForgeEngine._DialogueHookSeq)] = {
-                        func = fn,
-                        orig = origFn,
-                    }
+                    if type(origFn) == "function" then
+                        ForgeEngine.HookedDialogueFns[fn] = true
+                        ForgeEngine._DialogueHookSeq = (ForgeEngine._DialogueHookSeq or 0) + 1
+                        OrigHooks["DialogueRemoteOnEvent_" .. tostring(idx) .. "_" .. tostring(ForgeEngine._DialogueHookSeq)] = {
+                            func = fn,
+                            orig = origFn,
+                        }
+                    end
                 end
                 anyHooked = true
             end
@@ -10751,14 +10822,20 @@ function ForgeEngine.SellEquipmentBasket(basket)
     local function runSell(targetBasket)
         local sold = false
         if ForgeEngine.HasSellAnywherePass() then
-            pcall(function()
-                local KnitPkg = safeRequire(ReplicatedStorage.Shared.Packages.Knit)
-                local InvSvc = KnitPkg.GetService("InventoryService")
-                if InvSvc then
-                    local _, res = InvSvc:SellAnywhere(targetBasket, true):await()
-                    sold = (res == true)
-                end
-            end)
+            if Remotes.SellAnywhere then
+                local okS, resS = pcall(function() return Remotes.SellAnywhere:InvokeServer(targetBasket, true) end)
+                sold = (okS and resS == true)
+            end
+            if not sold then
+                runAsGameThread(function()
+                    local KnitPkg = safeRequire(ReplicatedStorage.Shared.Packages.Knit)
+                    local InvSvc = KnitPkg and KnitPkg.GetService("InventoryService")
+                    if InvSvc and type(InvSvc.SellAnywhere) == "function" then
+                        local _, res = InvSvc:SellAnywhere(targetBasket, true):await()
+                        sold = (res == true)
+                    end
+                end, 4.0)
+            end
         end
         if not sold then
             if not ensureAtMarbles() then return false end
@@ -11018,7 +11095,7 @@ function ForgeEngine.CloseForgeCleanly(FC, ForgeUI)
         -- Delayed guard in case Showcase's task.delay(0.1, ChangeSequence("OreSelect")) or task.delay(0.4, Open) ran right around close
         for _, delaySec in ipairs({ 0.25, 0.55 }) do
             task.delay(delaySec, function()
-                if ForgeEngine.SessionEpoch ~= myEpoch then return end
+                if not ScriptRunning or _G.__TheForge_RunEpoch ~= MY_RUN_EPOCH or ForgeEngine.SessionEpoch ~= myEpoch then return end
                 pcall(function()
                     if FC and FC.ForgeActive then
                         pcall(function() FC:EndForge() end)
@@ -11445,7 +11522,7 @@ function ForgeEngine._FinishPendingPreviousForge(FC, ForgeUI, PS, forgeModel, pr
     local resumedItem = nil
     local waitStart = os.clock()
     local oreSelectSince = nil
-    while ScriptRunning and (os.clock() - waitStart) < 90.0 do
+    while ScriptRunning and _G.__TheForge_RunEpoch == MY_RUN_EPOCH and (os.clock() - waitStart) < 90.0 do
         task.wait(0.25)
         ResolvePlayerData()
         local curEq = State.PlayerData and State.PlayerData.Data and State.PlayerData.Data.Inventory and State.PlayerData.Data.Inventory.Equipments
@@ -11694,6 +11771,15 @@ function ForgeEngine._RunSingleForgeRoll(FC, ForgeUI, PS, forgeModel, rollBatch,
     local function inject()
         if ForgeUI then
             runAsGameThread(function()
+                -- Purge any destroyed ore models left in ForgeUI.physicalOres by MeltMinigame/FastForge so UpdateAddedOres & MeltMinigame never index nil PrimaryPart
+                if type(ForgeUI.physicalOres) == "table" then
+                    for i = #ForgeUI.physicalOres, 1, -1 do
+                        local po = ForgeUI.physicalOres[i]
+                        if not po or not po.Parent or not po.PrimaryPart then
+                            table.remove(ForgeUI.physicalOres, i)
+                        end
+                    end
+                end
                 pcall(function() ForgeUI:SelectItemType(targetItemType) end)
                 ForgeUI.selectedItemType = targetItemType
                 ForgeUI.LockedClass = nil
@@ -11734,12 +11820,13 @@ function ForgeEngine._RunSingleForgeRoll(FC, ForgeUI, PS, forgeModel, rollBatch,
 
     inject()
     local meltDone = triggerMelt()
-    if meltDone and FC.Sequence == "OreSelect" then
+    -- Only retry Melt if the first ChangeSequence("Melt") actually finished & rejected (never stack concurrent Melt calls while in-flight!)
+    if meltDone and FC.ForgeActive and FC.Sequence == "OreSelect" then
         task.wait(0.9)
         if FC.ForgeActive and FC.Sequence == "OreSelect" then
             inject()
             local retryDone = triggerMelt()
-            if retryDone and FC.Sequence == "OreSelect" then
+            if retryDone and FC.ForgeActive and FC.Sequence == "OreSelect" then
                 ForgeEngine.CloseForgeCleanly(FC, ForgeUI)
                 task.wait(0.45)
                 if ForgeEngine._EnsureForgeOpen(FC, ForgeUI, PS, forgeModel) and FC.Sequence == "OreSelect" then
@@ -11758,7 +11845,7 @@ function ForgeEngine._RunSingleForgeRoll(FC, ForgeUI, PS, forgeModel, rollBatch,
     local newItem = nil
     local oreSelectIdleSince = nil
     local lastSeq = ""
-    while ScriptRunning and (os.clock() - forgeStart) < 90.0 do
+    while ScriptRunning and _G.__TheForge_RunEpoch == MY_RUN_EPOCH and (os.clock() - forgeStart) < 90.0 do
         task.wait(0.25)
         local curSeq = tostring(FC.Sequence or "")
         if curSeq ~= lastSeq and curSeq ~= "" and curSeq ~= "OreSelect" then
@@ -11790,6 +11877,8 @@ function ForgeEngine._RunSingleForgeRoll(FC, ForgeUI, PS, forgeModel, rollBatch,
     if newItem and newItem.GUID then
         preGuids[newItem.GUID] = true
         ForgeEngine.WaitForMinigamesClear(4.0)
+        -- Wait past ForgeController's ChangeSequence("OreSelect") task.delay(0.4) -> Forge:Open() so the next 1-1-1-1 roll never races with Open()
+        task.wait(0.50)
         return newItem, nil
     end
     return nil, "timeout"
@@ -11824,8 +11913,8 @@ function ForgeEngine.RunWeaponHunt1111(opts)
         local FC = SafeGetController("ForgeController", KnitPkg)
         local UIC = SafeGetController("UIController", KnitPkg)
         local ForgeUI = UIC and UIC.Modules and UIC.Modules.Forge
+        -- Never call KnitPkg.GetService directly on caller thread (strips Plugin capability); _EnsureForgeOpen uses Remotes.ProximityForge inside runAsGameThread
         local PS = nil
-        pcall(function() PS = KnitPkg and KnitPkg.GetService("ProximityService") end)
         local prox = workspace:FindFirstChild("Proximity")
         local forgeModel = prox and prox:FindFirstChild("Forge")
         if not FC or not forgeModel or not Equipments then
@@ -11896,13 +11985,9 @@ function ForgeEngine.RunWeaponHunt1111(opts)
                     ForgeEngine.SetWeaponHuntStatus(string.format("Found #%d: %s (~%d%%)", foundCount, tostring(resumedItem.Type), rQlty), "Kept target -> Continuing hunt...")
                     Notify("1-1-1-1 Target Found (#" .. tostring(foundCount) .. ")", msg .. " Continuing hunt...", 3.5)
                 end
-            elseif Config.WeaponHuntRefundDuds and resumedItem.GUID then
-                local rOk, _, rCnt = ForgeEngine.RecycleItemByGuid(resumedItem.GUID, resumedItem)
-                if rOk then
-                    totalRefundedOres = totalRefundedOres + (tonumber(rCnt) or 0)
-                end
-            elseif not Config.WeaponHuntRefundDuds and Config.WeaponHuntSellDuds == true and resumedItem.GUID then
-                huntDudGuids[resumedItem.GUID] = true
+            else
+                -- Never recycle or sell an unrelated interrupted PreviousForge craft as a 1-1-1-1 dud!
+                ForgeEngine.SetWeaponHuntStatus("Resumed Previous Forge Kept", "Kept interrupted " .. tostring(resumedItem.Type) .. " -> Starting 1-1-1-1 rolls...")
             end
         end
 
@@ -11915,7 +12000,7 @@ function ForgeEngine.RunWeaponHunt1111(opts)
         end
 
         local maxRolls = (opts and opts.maxRolls) or 500
-        while ScriptRunning and attempt < maxRolls do
+        while ScriptRunning and _G.__TheForge_RunEpoch == MY_RUN_EPOCH and attempt < maxRolls do
             if not Config.WeaponHuntRunning and not (opts and opts.triggeredByOverride and Config.WeaponHuntOverride) then
                 break
             end
@@ -11929,7 +12014,8 @@ function ForgeEngine.RunWeaponHunt1111(opts)
             end
 
             local _, _, eqFull, eqRem = ForgeEngine.GetEquipmentCapacityStatus()
-            if eqFull or eqRem <= 1 then
+            local needBagClear = eqFull or (eqRem <= 0) or (eqRem <= 1 and not Config.WeaponHuntRefundDuds and next(huntDudGuids) ~= nil)
+            if needBagClear then
                 ForgeEngine.CloseForgeCleanly(FC, ForgeUI)
                 flushDuds()
                 local _, _, stillFull, stillRem = ForgeEngine.GetEquipmentCapacityStatus()
@@ -12136,8 +12222,8 @@ function ForgeEngine.ExecuteArmorForgeAndSell(customBatchOrQueue, itemTypeOverri
         local FC = SafeGetController("ForgeController", KnitPkg)
         local UIC = SafeGetController("UIController", KnitPkg)
         local ForgeUI = UIC and UIC.Modules and UIC.Modules.Forge
+        -- Never call KnitPkg.GetService directly on caller thread (strips Plugin capability); openForgeSession uses Remotes.ProximityForge inside runAsGameThread
         local PS = nil
-        pcall(function() PS = KnitPkg.GetService("ProximityService") end)
         local prox = workspace:FindFirstChild("Proximity")
         local forgeModel = prox and prox:FindFirstChild("Forge")
         if not FC or not forgeModel then
@@ -12272,6 +12358,14 @@ function ForgeEngine.ExecuteArmorForgeAndSell(customBatchOrQueue, itemTypeOverri
                 if ForgeUI then
                     -- Run ForgeUI module methods in an isolated identity-2 child task
                     runAsGameThread(function()
+                        if type(ForgeUI.physicalOres) == "table" then
+                            for i = #ForgeUI.physicalOres, 1, -1 do
+                                local po = ForgeUI.physicalOres[i]
+                                if not po or not po.Parent or not po.PrimaryPart then
+                                    table.remove(ForgeUI.physicalOres, i)
+                                end
+                            end
+                        end
                         pcall(function() ForgeUI:SelectItemType(targetItemType) end)
                         ForgeUI.selectedItemType = targetItemType
                         ForgeUI.LockedClass = nil
@@ -12367,7 +12461,7 @@ function ForgeEngine.ExecuteArmorForgeAndSell(customBatchOrQueue, itemTypeOverri
             local newArmorItem = nil
             local lastReportedSeq = ""
             local oreSelectIdleSince = nil
-            while (os.clock() - forgeStart) < 90.0 do
+            while ScriptRunning and _G.__TheForge_RunEpoch == MY_RUN_EPOCH and (os.clock() - forgeStart) < 90.0 do
                 task.wait(0.25)
                 local curSeq = tostring(FC.Sequence or "")
                 if curSeq ~= lastReportedSeq and curSeq ~= "" and curSeq ~= "OreSelect" then
@@ -12619,16 +12713,22 @@ task.spawn(function()
     local KnitPkg = safeRequire(ReplicatedStorage.Shared.Packages.Knit)
     local UIC = SafeGetController("UIController", KnitPkg)
     local NotifMod = UIC and UIC.Modules and UIC.Modules.Notifications
+    if not ScriptRunning or _G.__TheForge_RunEpoch ~= MY_RUN_EPOCH then return end
     if NotifMod and type(NotifMod.Notify) == "function" then
-        safeHook(NotifMod, "Notify", "AutoForge_StashFullNotify", function(self, payload, ...)
-            if type(payload) == "table" and type(payload.Text) == "string" then
+        local origNotify = nil
+        origNotify = safeHook(NotifMod, "Notify", "AutoForge_StashFullNotify", function(self, payload, ...)
+            if ScriptRunning and _G.__TheForge_RunEpoch == MY_RUN_EPOCH and type(payload) == "table" and type(payload.Text) == "string" then
                 local plain = payload.Text:gsub("<[^>]->", ""):lower()
                 if (plain:find("stash", 1, true) or plain:find("inventory", 1, true) or plain:find("bag", 1, true))
                     and plain:find("full", 1, true) then
                     State.StashFullSignalUntil = os.clock() + 15.0
                 end
             end
-            return OrigHooks["AutoForge_StashFullNotify"].orig(self, payload, ...)
+            local hk = OrigHooks["AutoForge_StashFullNotify"]
+            local fn = (type(origNotify) == "function" and origNotify) or (hk and type(hk.orig) == "function" and hk.orig) or nil
+            if fn then
+                return fn(self, payload, ...)
+            end
         end)
     end
     end)
@@ -12947,6 +13047,10 @@ function ForgeEngine.EnsureMinigameHooks(fcInstance)
                 end
                 return table.unpack(out, 1, out.n)
             end
+            ForgeEngine._HammerRF = rf
+            if not ForgeEngine._HammerOrigInvoke then
+                ForgeEngine._HammerOrigInvoke = origInvoke
+            end
             ForgeEngine._WrappedHammerInvoke = wrapped
             pcall(function() rf.OnClientInvoke = wrapped end)
             return true
@@ -12966,15 +13070,50 @@ function ForgeEngine.EnsureMinigameHooks(fcInstance)
                         local lifetime = tonumber(noteData.Lifetime)
                         if lifetime and lifetime > 0 then
                             local targetDur = math.max(0.01, lifetime * getHammerGradeRatio())
-                            local tStart = workspace:GetServerTimeNow()
-                            local coarseWait = targetDur - 0.024
-                            if coarseWait > 0.005 then
-                                task.wait(coarseWait)
+                            local pg = LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")
+                            local hmGui = pg and pg:FindFirstChild("Forge") and pg.Forge:FindFirstChild("HammerMinigame")
+                            if hmGui and typeof(firesignal) == "function" then
+                                -- Render the REAL shrinking hammer circle via oldCreateNote and auto-click it at the exact green Perfect ring!
+                                local preSet = {}
+                                for _, ch in ipairs(hmGui:GetChildren()) do preSet[ch] = true end
+                                local wantZ = noteData.ZIndex
+                                local tStart = workspace:GetServerTimeNow()
+                                task.spawn(function()
+                                    local coarseWait = targetDur - 0.024
+                                    if coarseWait > 0.005 then task.wait(coarseWait) end
+                                    while ScriptRunning and _G.__TheForge_RunEpoch == MY_RUN_EPOCH and (Config.AutoHammer or State.IsAutoForging) and (workspace:GetServerTimeNow() - tStart) < (targetDur - 0.004) do
+                                        RunService.Heartbeat:Wait()
+                                    end
+                                    if not ScriptRunning or _G.__TheForge_RunEpoch ~= MY_RUN_EPOCH or not (Config.AutoHammer or State.IsAutoForging) then return end
+                                    if not hmGui or not hmGui.Parent then return end
+                                    local targetBtn, fallbackBtn = nil, nil
+                                    for _, ch in ipairs(hmGui:GetChildren()) do
+                                        if not preSet[ch] and ch:IsA("GuiButton") then
+                                            if wantZ ~= nil and ch.ZIndex == wantZ then
+                                                targetBtn = ch
+                                                break
+                                            elseif not fallbackBtn then
+                                                fallbackBtn = ch
+                                            end
+                                        end
+                                    end
+                                    local btn = targetBtn or (wantZ == nil and fallbackBtn or nil)
+                                    if btn and btn.Parent then
+                                        pcall(function() firesignal(btn.MouseButton1Click) end)
+                                    end
+                                end)
+                                return oldCreateNote(self, noteData, anvilPart, markerAttachment)
+                            else
+                                local tStart = workspace:GetServerTimeNow()
+                                local coarseWait = targetDur - 0.024
+                                if coarseWait > 0.005 then
+                                    task.wait(coarseWait)
+                                end
+                                while ScriptRunning and (workspace:GetServerTimeNow() - tStart) < (targetDur - 0.004) do
+                                    RunService.Heartbeat:Wait()
+                                end
+                                return true
                             end
-                            while ScriptRunning and (workspace:GetServerTimeNow() - tStart) < (targetDur - 0.004) do
-                                RunService.Heartbeat:Wait()
-                            end
-                            return true
                         end
                     end
                     return oldCreateNote(self, noteData, anvilPart, markerAttachment)
@@ -12988,13 +13127,23 @@ function ForgeEngine.EnsureMinigameHooks(fcInstance)
                     if type(minigameData) == "table" then
                         ForgeEngine._LastHammerData = minigameData
                     end
+                    -- Reset previous forge's wrapped OnClientInvoke ONLY when actively auto-hammering & getcallbackvalue is available
+                    ForgeEngine._HammerSessionSeq = (ForgeEngine._HammerSessionSeq or 0) + 1
+                    local myHammerSeq = ForgeEngine._HammerSessionSeq
+                    if ScriptRunning and _G.__TheForge_RunEpoch == MY_RUN_EPOCH and (Config.AutoHammer or State.IsAutoForging) and typeof(getcallbackvalue) == "function" then
+                        ForgeEngine._WrappedHammerInvoke = nil
+                        ForgeEngine._HammerOrigInvoke = nil
+                        if rf then
+                            pcall(function() rf.OnClientInvoke = nil end)
+                        end
+                    end
                     local res = table.pack(oldHammerStart(self, minigameData, ...))
-                    if ScriptRunning and rf and typeof(getcallbackvalue) == "function" then
+                    if ScriptRunning and _G.__TheForge_RunEpoch == MY_RUN_EPOCH and (Config.AutoHammer or State.IsAutoForging) and rf and typeof(getcallbackvalue) == "function" then
                         -- HammerMinigame.Start assigns `rf.OnClientInvoke` inside `task.delay(4, ...)` after the mold breaks.
-                        -- Watch every Heartbeat (NOT 80ms!) so we wrap OnClientInvoke on the VERY FIRST frame before Note #1 arrives!
+                        -- Watch every Heartbeat (up to 20s) so we wrap the fresh OnClientInvoke on the VERY FIRST frame before Note #1 arrives!
                         task.spawn(function()
-                            local deadline = os.clock() + 10.0
-                            while ScriptRunning and _G.__TheForge_RunEpoch == MY_RUN_EPOCH and os.clock() < deadline do
+                            local deadline = os.clock() + 20.0
+                            while ScriptRunning and _G.__TheForge_RunEpoch == MY_RUN_EPOCH and ForgeEngine._HammerSessionSeq == myHammerSeq and os.clock() < deadline do
                                 if wrapHammerRemoteInvoke(rf) then
                                     break
                                 end
@@ -13174,7 +13323,7 @@ function ForgeEngine.EnsureMinigameHooks(fcInstance)
                             -- forwarding to server so Note #1 NEVER slips through unwrapped!
                             local rf = ForgeEngine._HammerRF
                             if rf and type(ForgeEngine.WrapHammerRemoteInvoke) == "function" then
-                                local waitEnd = os.clock() + 0.55
+                                local waitEnd = os.clock() + 1.20
                                 while ScriptRunning and os.clock() < waitEnd do
                                     if ForgeEngine.WrapHammerRemoteInvoke(rf) then
                                         wrappedHammerNow = true
@@ -13221,6 +13370,25 @@ function ForgeEngine.EnsureMinigameHooks(fcInstance)
         local savedLineImgSize = nil
         local savedAreaSize = nil
 
+        ForgeEngine.RestorePourMinigameUI = function()
+            pcall(function()
+                local pg = LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")
+                local pmg = pg and pg:FindFirstChild("Forge") and pg.Forge:FindFirstChild("PourMinigame")
+                local fr = pmg and pmg:FindFirstChild("Frame")
+                local ar = fr and fr:FindFirstChild("Area")
+                local ln = fr and fr:FindFirstChild("Line")
+                if ar and savedAreaSize then ar.Size = savedAreaSize end
+                if ln and savedLineSize then
+                    ln.Size = savedLineSize
+                    local img = ln:FindFirstChildOfClass("ImageLabel")
+                    if img and savedLineImgSize then img.Size = savedLineImgSize end
+                end
+                savedAreaSize = nil
+                savedLineSize = nil
+                savedLineImgSize = nil
+            end)
+        end
+
         local function resolveMeltUpvalue()
             if meltStartFn and meltBoolUpvalIdx then return end
             pcall(function()
@@ -13245,7 +13413,7 @@ function ForgeEngine.EnsureMinigameHooks(fcInstance)
             RunService:UnbindFromRenderStep("Aether_ForgeMinigameDrive")
         end)
         RunService:BindToRenderStep("Aether_ForgeMinigameDrive", Enum.RenderPriority.First.Value, function()
-            if not ScriptRunning then return end
+            if not ScriptRunning or _G.__TheForge_RunEpoch ~= MY_RUN_EPOCH then return end
             local pgui = LocalPlayer:FindFirstChild("PlayerGui")
             local forgeGui = pgui and pgui:FindFirstChild("Forge")
             if not forgeGui then return end
@@ -13386,16 +13554,21 @@ task.spawn(function()
                             targetBtn = stats and stats:FindFirstChild("Frame") and stats.Frame:FindFirstChild("AcceptButton")
                         end
                         if targetBtn then
-                            runAsGameThread(function()
-                                local InputAction = safeRequire(ReplicatedStorage.Shared.InputAction)
-                                local actBtn = InputAction.Button(nil, targetBtn)
-                                if actBtn and actBtn.Activated then
-                                    actBtn.Activated:Fire()
-                                end
-                            end, 1.0)
+                            -- Prefer zero-allocation firesignal first (avoids leaking InputAction.Button listener wrappers on every 1-1-1-1 roll!)
                             if typeof(firesignal) == "function" then
                                 pcall(function() firesignal(targetBtn.Activated) end)
                                 pcall(function() firesignal(targetBtn.MouseButton1Click) end)
+                            else
+                                runAsGameThread(function()
+                                    local InputAction = safeRequire(ReplicatedStorage.Shared.InputAction)
+                                    local actBtn = InputAction.Button(nil, targetBtn)
+                                    if actBtn and actBtn.Activated then
+                                        actBtn.Activated:Fire()
+                                    end
+                                    if actBtn and type(actBtn.Destroy) == "function" then
+                                        pcall(function() actBtn:Destroy() end)
+                                    end
+                                end, 1.0)
                             end
                         end
                     end
@@ -13841,18 +14014,22 @@ do
             end)
         end))
     end
+    CraftEngine.ReplicaConns = CraftEngine.ReplicaConns or {}
     runAsGameThread(function()
+        if not ScriptRunning or _G.__TheForge_RunEpoch ~= MY_RUN_EPOCH then return end
         local pd = State.PlayerData or ResolvePlayerData()
         if pd and type(pd.OnWrite) == "function" then
             for _, writeKey in ipairs({ "AddOreCraft", "UnlockOreCraft", "SkipOreCraftTime", "CancelOreCraft" }) do
                 pcall(function()
-                    pd:OnWrite(writeKey, function()
-                        if not ScriptRunning then return end
+                    local wConn = pd:OnWrite(writeKey, function()
+                        if not ScriptRunning or _G.__TheForge_RunEpoch ~= MY_RUN_EPOCH then return end
                         task.delay(0.12, function()
+                            if not ScriptRunning or _G.__TheForge_RunEpoch ~= MY_RUN_EPOCH then return end
                             pcall(CraftEngine.UpdateStatus)
                             pcall(CraftEngine.ScheduleCompletionClaim)
                         end)
                     end)
+                    if wConn then table.insert(CraftEngine.ReplicaConns, wConn) end
                 end)
             end
         end
@@ -14045,6 +14222,16 @@ function CombatEngine.TrySwingWeapon(mHRP)
     end
     local inFlight = CombatEngine.InFlightAttacks or 0
     if (nowAtk - (CombatEngine.LastMobAttack or 0)) >= 0.06 and inFlight < 3 and not CombatEngine.IsBlockingOrParrying() and Remotes.ToolActivated then
+        -- Always ensure grounded Behind Enemy / Guild melee character is facing the target mob right before swinging (prevents whiffing sideways/backwards!)
+        local swingPart = (mHRP and mHRP.Parent and mHRP:IsA("BasePart")) and mHRP
+            or (tgtMob and tgtMob.Parent and (tgtMob:FindFirstChild("HumanoidRootPart") or tgtMob:FindFirstChildWhichIsA("BasePart")))
+        if swingPart and State.HRP and not State.HRP.Anchored and not CombatEngine.HoverLockActive and not (NavEngine and NavEngine.IsGliding) then
+            local pNow = State.HRP.Position
+            local flatToMob = Vector3.new(swingPart.Position.X - pNow.X, 0, swingPart.Position.Z - pNow.Z)
+            if flatToMob.Magnitude > 0.35 and flatToMob.Magnitude <= 18.0 then
+                State.HRP.CFrame = NavEngine.SafeLookAt(pNow, Vector3.new(swingPart.Position.X, pNow.Y, swingPart.Position.Z), State.HRP.CFrame)
+            end
+        end
         CombatEngine.LastMobAttack = nowAtk
         CombatEngine.InFlightAttacks = inFlight + 1
         task.spawn(function()
@@ -14666,6 +14853,7 @@ function CombatEngine.ClearStanceLock()
     CombatEngine.UnderDodgeUntil = 0
     CombatEngine.ActiveStanceCF = nil
     CombatEngine.ActiveStanceMob = nil
+    CombatEngine.FacingLockMob = nil
     CombatEngine.LastStanceWritePos = nil
     CombatEngine.SetHoverStance(false)
     -- Critical Under-Map / Spirit Golem Under-Dodge / RaidLevels void guard: if releasing hover stance while beneath a floor, surface IMMEDIATELY before gravity drops HRP into the void!
@@ -14809,10 +14997,68 @@ do
             if CombatEngine.ActiveStanceCF or CombatEngine.HoverLockActive then
                 CombatEngine.ClearStanceLock()
             end
+            -- Pure in-place yaw facing on Guild Island only when stopped in melee range (zero movement/hovering!)
+            local fMob = CombatEngine.FacingLockMob
+            if fMob and State.HRP and not State.HRP.Anchored and State.Humanoid and State.Humanoid.Health > 0
+                and Config.AutoRaid and not (NavEngine and NavEngine.IsGliding) and not CombatEngine.IsYieldingToHigherPriority()
+                and now >= (CombatEngine.DodgeUntil or 0) and now >= (CombatEngine.RubberbandPauseUntil or 0) then
+                local fHum = fMob.Parent and fMob:FindFirstChildOfClass("Humanoid")
+                local fHrp = fMob.Parent and (fMob:FindFirstChild("HumanoidRootPart") or fMob:FindFirstChildWhichIsA("BasePart"))
+                if fHum and fHum.Health > 0 and fHrp then
+                    local pNow = State.HRP.Position
+                    local flatD = Vector3.new(fHrp.Position.X - pNow.X, 0, fHrp.Position.Z - pNow.Z).Magnitude
+                    if flatD > 0.35 and flatD <= 15.0 then
+                        if not CombatEngine.IsBlockingOrParrying() then
+                            State.Humanoid.AutoRotate = false
+                            State.HRP.CFrame = NavEngine.SafeLookAt(pNow, Vector3.new(fHrp.Position.X, pNow.Y, fHrp.Position.Z), State.HRP.CFrame)
+                        end
+                    else
+                        CombatEngine.FacingLockMob = nil
+                        State.Humanoid.AutoRotate = true
+                    end
+                else
+                    CombatEngine.FacingLockMob = nil
+                    State.Humanoid.AutoRotate = true
+                end
+            elseif fMob then
+                CombatEngine.FacingLockMob = nil
+                if State.Humanoid then State.Humanoid.AutoRotate = true end
+            end
             return
         end
         local cf = CombatEngine.ActiveStanceCF
-        if not cf or not State.HRP or not NavEngine.IsValidCF(cf) then return end
+        if not cf or not State.HRP or not NavEngine.IsValidCF(cf) then
+            -- 60 FPS pure in-place horizontal facing lock for grounded Behind Enemy / Asura / Eclipse Temple combat (zero position change -> 0 Anti-TP risk!)
+            local fMob = CombatEngine.FacingLockMob
+            if fMob and State.HRP and not State.HRP.Anchored and State.Humanoid and State.Humanoid.Health > 0 then
+                local combatActive = Config.AutoMobFarm or Config.AutoRaid or Config.AutoDungeon or State.InAutoDefense
+                local fHum = fMob.Parent and fMob:FindFirstChildOfClass("Humanoid")
+                local fHrp = fMob.Parent and (fMob:FindFirstChild("HumanoidRootPart") or fMob:FindFirstChildWhichIsA("BasePart"))
+                local muted = (RaidEngine and RaidEngine.DungeonSuppressAttack == true) or (NavEngine and NavEngine.IsGliding) or CombatEngine.IsYieldingToHigherPriority()
+                if not combatActive or muted or not fHum or fHum.Health <= 0 or not fHrp then
+                    CombatEngine.FacingLockMob = nil
+                    if State.Humanoid and not CombatEngine.HoverLockActive then
+                        State.Humanoid.AutoRotate = true
+                    end
+                elseif now >= (CombatEngine.DodgeUntil or 0) and now >= (CombatEngine.RubberbandPauseUntil or 0) then
+                    local pNow = State.HRP.Position
+                    local flatD = Vector3.new(fHrp.Position.X - pNow.X, 0, fHrp.Position.Z - pNow.Z).Magnitude
+                    if flatD > 18.0 then
+                        CombatEngine.FacingLockMob = nil
+                        State.Humanoid.AutoRotate = true
+                    elseif flatD > 0.30 then
+                        State.Humanoid.AutoRotate = false
+                        local faceCF = CombatEngine.IsBlockingOrParrying()
+                            and CombatEngine.ApplyParryFacing(State.HRP.CFrame)
+                            or NavEngine.SafeLookAt(pNow, Vector3.new(fHrp.Position.X, pNow.Y, fHrp.Position.Z), State.HRP.CFrame)
+                        if faceCF and NavEngine.IsValidCF(faceCF) then
+                            State.HRP.CFrame = faceCF
+                        end
+                    end
+                end
+            end
+            return
+        end
         if not State.Humanoid or State.Humanoid.Health <= 0 or State.Humanoid:GetState() == Enum.HumanoidStateType.Dead then
             CombatEngine.ClearStanceLock()
             return
@@ -14907,7 +15153,13 @@ do
         local moveVel = Vector3.zero
         if dMag > maxStep and dMag > 0.01 then
             local stepPos = curPos + delta.Unit * maxStep
-            writeCF = CFrame.new(stepPos) * cf.Rotation
+            local sMob = (not CombatEngine.UnderDodgeActive) and CombatEngine.ActiveStanceMob or nil
+            local sHrp = sMob and sMob.Parent and (sMob:FindFirstChild("HumanoidRootPart") or sMob:FindFirstChildWhichIsA("BasePart"))
+            if sHrp then
+                writeCF = NavEngine.SafeLookAt(stepPos, Vector3.new(sHrp.Position.X + 0.05, sHrp.Position.Y, sHrp.Position.Z), cf)
+            else
+                writeCF = CFrame.new(stepPos) * cf.Rotation
+            end
             if inDungeonLock then
                 moveVel = delta.Unit * safeSpeed
             end
@@ -15021,6 +15273,8 @@ function CombatEngine.EngageTargetMob(mob, opts)
             return true, 0.08
         end
         if flatD > (desiredMelee + 2.0) then
+            CombatEngine.FacingLockMob = nil
+            State.Humanoid.AutoRotate = true
             -- Compute flanking target slightly behind boss when close, or boss floor position when far, and step via PathfindingService!
             local goalPos = mP
             if flatD <= 24.0 then
@@ -15033,6 +15287,8 @@ function CombatEngine.EngageTargetMob(mob, opts)
             NavEngine.StepGuildPathTo(goalPos, desiredMelee + 1.2, mob)
         else
             NavEngine.GuildPath = nil
+            CombatEngine.FacingLockMob = mob
+            State.Humanoid.AutoRotate = false
             pcall(function() State.Humanoid:MoveTo(myP) end)
             pcall(function() State.Humanoid:Move(Vector3.zero, false) end)
             if not CombatEngine.IsBlockingOrParrying() and flatD > 0.35 then
@@ -15144,7 +15400,7 @@ function CombatEngine.EngageTargetMob(mob, opts)
                 CombatEngine.SetHoverStance(true)
                 local needSlide = useUnderDodge
                     and ((curPos - retreatCF.Position).Magnitude > 2.4)
-                    or (horizDistFromBoss < (safeDist - 4.0))
+                    or ((not useUnderDodge) and (horizDistFromBoss < (safeDist - 4.0)))
                 if needSlide then
                     local evadeSpeed = safeCombatSpeed
                     local stepStart = os.clock()
@@ -15448,7 +15704,7 @@ function CombatEngine.EngageTargetMob(mob, opts)
                 end
                 local moveDir = delta.Unit
                 local stepPos = curPos + moveDir * math.min(dMag, slideSpeed * dt, maxFrameStep)
-                local nextCF = CFrame.new(stepPos) * liveTarget.Rotation
+                local nextCF = NavEngine.SafeLookAt(stepPos, Vector3.new(mHRP.Position.X + 0.05, mHRP.Position.Y, mHRP.Position.Z), liveTarget)
                 prevWritePos = stepPos
                 CombatEngine.ActiveStanceCF = nextCF
                 CombatEngine.LastStanceWritePos = stepPos
@@ -15501,12 +15757,17 @@ function CombatEngine.EngageTargetMob(mob, opts)
         CombatEngine.ActiveStanceCF = nil
         CombatEngine.ActiveStanceMob = nil
         CombatEngine.LastStanceWritePos = nil
+        CombatEngine.FacingLockMob = mob
         if State.HRP and not isDodging then
             if State.HRP.Anchored then State.HRP.Anchored = false end
             if not Config.Noclip and not NavEngine.IsGliding then
                 NavEngine.RestoreCharacterPhysics()
             end
-            if State.Humanoid then State.Humanoid.AutoRotate = false end
+            if State.Humanoid then
+                State.Humanoid.AutoRotate = false
+                pcall(function() State.Humanoid:MoveTo(State.HRP.Position) end)
+                pcall(function() State.Humanoid:Move(Vector3.zero, false) end)
+            end
             if not CombatEngine.IsBlockingOrParrying() then
                 local pNow = State.HRP.Position
                 local lookTarget = Vector3.new(mHRP.Position.X, pNow.Y, mHRP.Position.Z)
@@ -15545,7 +15806,7 @@ function CombatEngine.EngageTargetMob(mob, opts)
             CombatEngine.LastStanceWritePos = charPos
         elseif isBehind and inDungeonCombat then
             -- Inside Eclipse Temple grounded boss/mob combat: NEVER snap HRP.CFrame to chase the boss (eliminates ANTI-TP kicks!).
-            -- Walk natively via Humanoid:MoveTo at player WalkSpeed and rotate facing in-place!
+            -- Walk natively via Humanoid:MoveTo at player WalkSpeed while locking yaw toward the enemy in melee range!
             CombatEngine.ClearStanceLock()
             CombatEngine.LastBehindReposition = os.clock()
             if State.HRP.Anchored then State.HRP.Anchored = false end
@@ -15554,36 +15815,52 @@ function CombatEngine.EngageTargetMob(mob, opts)
             end
             if State.Humanoid then
                 State.Humanoid.PlatformStand = false
-                State.Humanoid.AutoRotate = true
                 if horizDist > 2.0 then
+                    if mobDistHoriz <= 15.0 then
+                        CombatEngine.FacingLockMob = mob
+                        State.Humanoid.AutoRotate = false
+                    else
+                        CombatEngine.FacingLockMob = nil
+                        State.Humanoid.AutoRotate = true
+                    end
                     pcall(function() State.Humanoid:MoveTo(targetCFrame.Position) end)
                 else
+                    CombatEngine.FacingLockMob = mob
+                    State.Humanoid.AutoRotate = false
+                    pcall(function() State.Humanoid:MoveTo(State.HRP.Position) end)
                     pcall(function() State.Humanoid:Move(Vector3.zero, false) end)
-                    if not CombatEngine.IsBlockingOrParrying() then
-                        local pNow = State.HRP.Position
-                        local lookTarget = Vector3.new(mHRP.Position.X, pNow.Y, mHRP.Position.Z)
-                        State.HRP.CFrame = NavEngine.SafeLookAt(pNow, lookTarget, State.HRP.CFrame)
-                    end
+                end
+                if mobDistHoriz <= 15.0 and not CombatEngine.IsBlockingOrParrying() then
+                    local pNow = State.HRP.Position
+                    local lookTarget = Vector3.new(mHRP.Position.X, pNow.Y, mHRP.Position.Z)
+                    State.HRP.CFrame = NavEngine.SafeLookAt(pNow, lookTarget, State.HRP.CFrame)
                 end
             end
             loopDelay = 0.05
         elseif isBehind and horizDist <= (isKitingTarget and 26.0 or 14.0) then
             -- Behind Enemy Anti-TP safe smooth reposition (NEVER instant-teleports 14-26 studs!)
             CombatEngine.ClearStanceLock()
+            CombatEngine.FacingLockMob = mob
             CombatEngine.LastBehindReposition = os.clock()
             if State.HRP.Anchored then State.HRP.Anchored = false end
             if not Config.Noclip and not NavEngine.IsGliding then
                 NavEngine.RestoreCharacterPhysics()
             end
-            if State.Humanoid then State.Humanoid.AutoRotate = false end
+            if State.Humanoid then
+                State.Humanoid.AutoRotate = false
+                pcall(function() State.Humanoid:MoveTo(State.HRP.Position) end)
+                pcall(function() State.Humanoid:Move(Vector3.zero, false) end)
+            end
             local safePos = targetCFrame.Position
             if State.HRP.Position.Y > safePos.Y and (State.HRP.Position.Y - safePos.Y) <= 1.6 then
                 safePos = Vector3.new(safePos.X, State.HRP.Position.Y, safePos.Z)
             end
-            local rot = CombatEngine.IsBlockingOrParrying() and State.HRP.CFrame.Rotation or targetCFrame.Rotation
             local dBehind = (safePos - charPos).Magnitude
             if dBehind <= 2.6 then
-                State.HRP.CFrame = CFrame.new(safePos) * rot
+                local stepFaceCF = CombatEngine.IsBlockingOrParrying()
+                    and (CFrame.new(safePos) * State.HRP.CFrame.Rotation)
+                    or NavEngine.SafeLookAt(safePos, Vector3.new(mHRP.Position.X, safePos.Y, mHRP.Position.Z), targetCFrame)
+                State.HRP.CFrame = stepFaceCF
                 local curVelY = State.HRP.AssemblyLinearVelocity.Y
                 State.HRP.AssemblyLinearVelocity = Vector3.new(0, math.max(curVelY, 0), 0)
                 State.HRP.AssemblyAngularVelocity = Vector3.zero
@@ -15613,9 +15890,11 @@ function CombatEngine.EngageTargetMob(mob, opts)
                     end
                     local delta = dest - cNow
                     local dm = delta.Magnitude
-                    local lRot = CombatEngine.IsBlockingOrParrying() and State.HRP.CFrame.Rotation or liveCF.Rotation
                     if dm <= 2.4 then
-                        State.HRP.CFrame = CFrame.new(dest) * lRot
+                        local endCF = CombatEngine.IsBlockingOrParrying()
+                            and (CFrame.new(dest) * State.HRP.CFrame.Rotation)
+                            or NavEngine.SafeLookAt(dest, Vector3.new(mHRP.Position.X, dest.Y, mHRP.Position.Z), liveCF)
+                        State.HRP.CFrame = endCF
                         State.HRP.AssemblyLinearVelocity = Vector3.zero
                         break
                     end
@@ -15630,7 +15909,11 @@ function CombatEngine.EngageTargetMob(mob, opts)
                         end
                     end
                     prevWritePos = stepPos
-                    State.HRP.CFrame = CFrame.new(stepPos) * lRot
+                    -- ALWAYS face the live mob from our ACTUAL stepPos (never copy liveCF.Rotation from behind the mob, which faces 180 deg backwards!)
+                    local slideCF = CombatEngine.IsBlockingOrParrying()
+                        and (CFrame.new(stepPos) * State.HRP.CFrame.Rotation)
+                        or NavEngine.SafeLookAt(stepPos, Vector3.new(mHRP.Position.X, stepPos.Y, mHRP.Position.Z), State.HRP.CFrame)
+                    State.HRP.CFrame = slideCF
                     State.HRP.AssemblyLinearVelocity = Vector3.zero
                     State.HRP.AssemblyAngularVelocity = Vector3.zero
                     if dm <= 10.0 then
@@ -16079,6 +16362,9 @@ RaidEngine.NoEnemySince = nil
 
 function RaidEngine.IsInGuildIsland()
     if RaidEngine.GuildPlaceSet[game.PlaceId] then return true end
+    if RaidEngine._GuildPlaceChecked == game.PlaceId then
+        return RaidEngine._IsGuildPlaceCached == true
+    end
     local ok, res = pcall(function()
         local GI = safeRequire(ReplicatedStorage.Shared.Data.GuildIsland)
         if GI and type(GI.IsHere) == "function" then
@@ -16091,7 +16377,9 @@ function RaidEngine.IsInGuildIsland()
         end
         return false
     end)
-    return ok and res == true
+    RaidEngine._GuildPlaceChecked = game.PlaceId
+    RaidEngine._IsGuildPlaceCached = (ok and res == true)
+    return RaidEngine._IsGuildPlaceCached
 end
 
 function RaidEngine.IsGuildNaturalWalkActive()
@@ -16411,7 +16699,9 @@ function RaidEngine.MarkAbyssCycleComplete(forceRefresh)
         if ab.curWeek then
             Config.MultiActAbyssDoneWeek = ab.curWeek
         end
-        if ab.weekEndsAt and ab.weekEndsAt > os.time() then
+        local okSrv, srvNow = pcall(function() return workspace:GetServerTimeNow() end)
+        local refNow = (okSrv and type(srvNow) == "number") and srvNow or os.time()
+        if ab.weekEndsAt and ab.weekEndsAt > refNow then
             Config.MultiActAbyssDoneUntil = math.max(tonumber(Config.MultiActAbyssDoneUntil) or 0, math.floor(ab.weekEndsAt))
         end
     end
@@ -17411,15 +17701,56 @@ function RaidEngine.GetDungeonTierInfo(dungeonName)
     if type(raidsTbl) == "table" and type(raidsTbl[dungeonName]) == "table" then
         cleared = math.floor(tonumber(raidsTbl[dungeonName].ClearedTier) or 0)
     end
-    local maxUnlocked = math.clamp(cleared + 1, 1, 4)
+    local maxUnlocked = math.clamp(cleared + 1, 1, 5)
     local sel = tostring(Config.DungeonTier or "Auto (Highest Unlocked)")
     local tierNum = maxUnlocked
     local parsed = tonumber(sel:match("^(%d+)"))
     if parsed then
         tierNum = math.clamp(parsed, 1, maxUnlocked)
     end
-    local names = { [1] = "Normal", [2] = "Epic", [3] = "Legendary", [4] = "Mythic" }
+    local names = { [1] = "Normal", [2] = "Epic", [3] = "Legendary", [4] = "Mythic", [5] = "Hardcore" }
     return tierNum, names[tierNum] or ("Tier " .. tostring(tierNum)), cleared, maxUnlocked
+end
+
+-- Detects Hardcore (Tier 5) Eclipse Temple runs and returns remaining Sandstorm grace seconds (300s after Step 8 Statues)
+function RaidEngine.GetHardcoreSandstormStatus()
+    local tierAttr = tonumber(workspace:GetAttribute("DungeonTier"))
+    local deadlineAttr = tonumber(workspace:GetAttribute("DungeonDeadline"))
+    local timeStopped = workspace:GetAttribute("DungeonTimeStopped") == true
+    local isHardcore = (tierAttr ~= nil and tierAttr >= 5) or (deadlineAttr ~= nil)
+    if not isHardcore and tierAttr ~= nil then
+        pcall(function()
+            local runName = tostring(workspace:GetAttribute("DungeonRun") or Config.DungeonName or "Eclipse Temple")
+            local DMod = safeRequire(ReplicatedStorage.Shared.Data.Dungeon)
+            local tCfg = DMod and DMod.GetTier and DMod.GetTier(runName, tierAttr)
+            if type(tCfg) == "table" and (tCfg.Hardcore == true or (type(tCfg.Sandstorm) == "table" and tCfg.Sandstorm.Enabled == true)) then
+                isHardcore = true
+            end
+        end)
+    end
+    if not isHardcore and tierAttr == nil then
+        local sel = tostring(Config.DungeonTier or "")
+        if sel:lower():find("hardcore", 1, true) ~= nil or tonumber(sel:match("^(%d+)")) == 5 then
+            isHardcore = true
+        elseif sel == "Auto (Highest Unlocked)" then
+            local autoTier = select(1, RaidEngine.GetDungeonTierInfo())
+            if autoTier and autoTier >= 5 then
+                isHardcore = true
+            end
+        end
+    end
+    if not isHardcore then
+        return false, nil, timeStopped
+    end
+    local remSec = nil
+    if deadlineAttr ~= nil then
+        local okSrv, srvNow = pcall(function() return workspace:GetServerTimeNow() end)
+        local refNow = (okSrv and type(srvNow) == "number") and srvNow or os.time()
+        remSec = deadlineAttr - refNow
+    elseif RaidEngine.DungeonHardcoreStep9At then
+        remSec = 300.0 - (os.clock() - RaidEngine.DungeonHardcoreStep9At)
+    end
+    return true, remSec, timeStopped
 end
 
 function RaidEngine.IsInActiveRun()
@@ -17966,12 +18297,14 @@ end
 
 function RaidEngine.PickSpecificAbyssCard(cardId, dispName, rarity, reasonTag)
     if cardId == nil or not Remotes.AbyssPickCard then return false end
-    local ok = pcall(function() return Remotes.AbyssPickCard:InvokeServer(cardId) end)
-    if ok then
-        local normNum = tonumber(cardId) or RaidEngine.CardNumById[cardId]
-        RaidEngine.OwnedCards[cardId] = (RaidEngine.OwnedCards[cardId] or 0) + 1
-        if normNum and normNum ~= cardId then
-            RaidEngine.OwnedCards[normNum] = (RaidEngine.OwnedCards[normNum] or 0) + 1
+    local ok, res = pcall(function() return Remotes.AbyssPickCard:InvokeServer(cardId) end)
+    if ok and res ~= false then
+        if not (Remotes.AbyssCardPicked and Remotes.AbyssCardPicked:IsA("RemoteEvent")) then
+            local normNum = tonumber(cardId) or RaidEngine.CardNumById[cardId]
+            RaidEngine.OwnedCards[cardId] = (RaidEngine.OwnedCards[cardId] or 0) + 1
+            if normNum and normNum ~= cardId then
+                RaidEngine.OwnedCards[normNum] = (RaidEngine.OwnedCards[normNum] or 0) + 1
+            end
         end
         RaidEngine.LastCardPick = os.clock()
         RaidEngine.Notify(
@@ -18155,12 +18488,14 @@ function RaidEngine.HandleCardOffer(offer)
     end
 
     if bestId ~= nil and Remotes.AbyssPickCard then
-        local ok = pcall(function() return Remotes.AbyssPickCard:InvokeServer(bestId) end)
-        if ok then
-            local normNum = tonumber(bestId) or RaidEngine.CardNumById[bestId]
-            RaidEngine.OwnedCards[bestId] = (RaidEngine.OwnedCards[bestId] or 0) + 1
-            if normNum and normNum ~= bestId then
-                RaidEngine.OwnedCards[normNum] = (RaidEngine.OwnedCards[normNum] or 0) + 1
+        local ok, res = pcall(function() return Remotes.AbyssPickCard:InvokeServer(bestId) end)
+        if ok and res ~= false then
+            if not (Remotes.AbyssCardPicked and Remotes.AbyssCardPicked:IsA("RemoteEvent")) then
+                local normNum = tonumber(bestId) or RaidEngine.CardNumById[bestId]
+                RaidEngine.OwnedCards[bestId] = (RaidEngine.OwnedCards[bestId] or 0) + 1
+                if normNum and normNum ~= bestId then
+                    RaidEngine.OwnedCards[normNum] = (RaidEngine.OwnedCards[normNum] or 0) + 1
+                end
             end
             RaidEngine.LastCardPick = os.clock()
             RaidEngine.Notify("Abyss Card Picked", string.format("%s [%s] (score %d)", tostring(bestName), tostring(bestRarity), math.floor(bestScore)), 3.0)
@@ -18784,9 +19119,9 @@ function RaidEngine.MoveToPartySpot(padPos, maxDist, modeLabel, isAuto)
         end
         if dist > safeRadius then
             RaidEngine.StatusText = "Gliding to " .. tostring(modeLabel or "Party") .. " Spot..."
-            local ok = NavEngine.NavigateTo(CFrame.new(padPos + Vector3.new(0, 2.0, 0)), true)
+            local okCall, okNav = pcall(NavEngine.NavigateTo, CFrame.new(padPos + Vector3.new(0, 2.0, 0)), true)
             State.IsMovingToRaidPad = false
-            if not ok or not State.HRP then
+            if not okCall or not okNav or not State.HRP then
                 return false
             end
         else
@@ -18955,7 +19290,7 @@ function RaidEngine.RunPreRunIslandMaintenance(forceNow)
                     break
                 end
             end
-            if (needCeyNpc and not ceyLoaded) and (needDepot and not keeperLoaded) then
+            if (needCeyNpc and not ceyLoaded) or (needDepot and not keeperLoaded) then
                 streamedOk = false
             end
         end
@@ -19891,13 +20226,14 @@ do
             RaidEngine.MatchmakingState = st
             RaidEngine.MatchmakingStateAt = os.clock()
             if st.Mode == "Found" and st.Id and st.Answered == nil and (Config.AutoDungeon or RaidEngine.ManualDungeonSearchPending) then
+                local wasManualSearch = (RaidEngine.ManualDungeonSearchPending == true)
                 RaidEngine.ManualDungeonSearchPending = false
                 task.spawn(function()
                     if Config.AutoExecOnTeleport and MiscEngine and type(MiscEngine.QueueOnTeleportNow) == "function" then
                         pcall(MiscEngine.QueueOnTeleportNow, false)
                     end
                     task.wait(0.15)
-                    if not ScriptRunning or (not Config.AutoDungeon and not RaidEngine.ManualDungeonSearchPending) then return end
+                    if not ScriptRunning or (not Config.AutoDungeon and not wasManualSearch) then return end
                     if Remotes.MatchmakingRespond then
                         pcall(function() Remotes.MatchmakingRespond:InvokeServer(st.Id, true) end)
                     end
@@ -20002,14 +20338,16 @@ do
                 or (RaidEngine.SeenDungeonRunThisPlace == true)
                 or (workspace:GetAttribute("DungeonTier") ~= nil)
                 or (type(data) == "table" and (data.Dungeon ~= nil or data.IsDungeon == true or data.Mode == "Dungeon" or (type(data.Name) == "string" and data.Name:find("Temple", 1, true) ~= nil)))
-                or (Config.AutoDungeon == true)
             )
             local isLeader = type(data) ~= "table" or data.Leader == nil or data.Leader == LocalPlayer.UserId
-            local didVictory = type(data) == "table" and (data.Victory == true or data.Cleared == true or data.Won == true or (data.Failed ~= true and data.Defeat ~= true))
+            local didVictory = type(data) == "table" and (
+                data.RaidWon == true or data.Victory == true or data.Cleared == true or data.Won == true
+                or (data.RaidWon == nil and data.Failed ~= true and data.Defeat ~= true)
+            )
             local curTier = tonumber(workspace:GetAttribute("DungeonTier")) or (type(data) == "table" and tonumber(data.Tier)) or 1
             local isRerollRestart = (RaidEngine.AbyssCardRerollPending == true) and (not isDungeonEnd) and (Config.AutoRaid == true) and (Config.AbyssRerollEnabled == true)
-            -- Immediately persist 12h Abyss completion BEFORE any task.wait(1.0) so fast server teleports can NEVER miss saving MultiActAbyssDoneWeek/DoneUntil!
-            if Config.MultiActEnabled and isAbyssEnd and not isRerollRestart then
+            -- Immediately persist 12h Abyss completion BEFORE any task.wait(1.0) (skip if interrupted by Guild Boss so Abyss resumes after Guild Boss!)
+            if Config.MultiActEnabled and isAbyssEnd and not isRerollRestart and Config.MultiActInterruptedActivity ~= "Abyss" then
                 pcall(RaidEngine.MarkAbyssCycleComplete, false)
             end
             local endEpoch = (RaidEngine.EndVoteEpoch or 0) + 1
@@ -20020,7 +20358,7 @@ do
                 if not ScriptRunning or RaidEngine.EndVoteEpoch ~= endEpoch or not RaidEngine.IsEnded then return end
                 if not (Config.AutoRaid or Config.AutoDungeon) then return end
                 local pe = State.PotionEngine
-                local inTowerPlace = RaidEngine.RaidPlaceSet and RaidEngine.RaidPlaceSet[game.PlaceId] == true
+                local inTowerPlace = (not isAbyssEnd) and (not isDungeonEnd) and RaidEngine.RaidPlaceSet and RaidEngine.RaidPlaceSet[game.PlaceId] == true
                 local hpCount = (pe and type(pe.GetTotalHealthPotionsOwned) == "function") and pe.GetTotalHealthPotionsOwned() or 1
                 local targetHpStock = math.clamp(math.floor(tonumber(Config.RaidHealthPotStock) or 5), 1, 10)
                 local dmgCount = (pe and type(pe.GetTotalDamagePotionsOwned) == "function") and pe.GetTotalDamagePotionsOwned() or 1
@@ -20060,10 +20398,10 @@ do
                     return RaidEngine.LastVoteState
                 end
 
-                local wantRetry = isRerollRestart or (isDungeonEnd and (Config.DungeonAutoRetry ~= false) or Config.AutoRaidRetry)
-                -- Multi-Activity Integration hook: mark Abyss complete for this 12h cycle, or yield Retry immediately when a higher-priority activity is due!
+                local wantRetry = isRerollRestart or (if isDungeonEnd then (Config.DungeonAutoRetry ~= false) else (Config.AutoRaidRetry == true))
+                -- Multi-Activity Integration hook: mark Abyss complete for this 12h cycle (unless Guild Boss interrupted it), or yield Retry immediately when a higher-priority activity is due!
                 if Config.MultiActEnabled and not isRerollRestart then
-                    if isAbyssEnd then
+                    if isAbyssEnd and Config.MultiActInterruptedActivity ~= "Abyss" then
                         local abEnd = RaidEngine.MarkAbyssCycleComplete(true)
                         wantRetry = false
                         local resetStr = (abEnd and abEnd.secUntilReset) and RaidEngine.FormatCountdownHMS(abEnd.secUntilReset) or "12h"
@@ -20224,7 +20562,7 @@ do
                     if needIslandRestock then
                         RaidEngine.Notify(isDungeonEnd and "Auto Dungeon" or "Auto Raid", string.format("Out of potions (%s) — enable Auto-Execute on Teleport to restock on Island", restockSummary), 3.5)
                     end
-                    local wantNext = isDungeonEnd and Config.DungeonAutoNextTier and didVictory and curTier < 4
+                    local wantNext = isDungeonEnd and Config.DungeonAutoNextTier and didVictory and curTier < 5
                     RaidEngine.Notify(
                         isDungeonEnd and "Auto Dungeon" or (isRerollRestart and "Abyss Card Reroll" or "Auto Raid"),
                         isRerollRestart and ("Instant Restart #" .. tostring(RaidEngine.AbyssRerollAttempts or 1) .. " -> Retrying Floor 1!")
@@ -20332,6 +20670,7 @@ do
             RaidEngine.DungeonSellFailUntil = 0
             RaidEngine.DungeonMineRunId = nil
             RaidEngine.DungeonMineStartAt = nil
+            RaidEngine.DungeonHardcoreStep9At = nil
             RaidEngine.DungeonMineFinalSweep = false
             RaidEngine.DungeonFinalSweepSet = {}
             RaidEngine.DungeonFinalSweepStartAt = 0
@@ -20352,6 +20691,8 @@ do
             if RaidEngine.LionBlockedEdges then table.clear(RaidEngine.LionBlockedEdges) end
             if RaidEngine.LionPairSkipUntil then table.clear(RaidEngine.LionPairSkipUntil) end
             if RaidEngine.LionLastMove then table.clear(RaidEngine.LionLastMove) end
+            if RaidEngine.LionWrongTile then table.clear(RaidEngine.LionWrongTile) end
+            if RaidEngine.SkippedOrbs then table.clear(RaidEngine.SkippedOrbs) end
             RaidEngine.LionTileWait = nil
             RaidEngine.DungeonLionPushUntil = 0
             RaidEngine.DungeonLionBurstStart = nil
@@ -20848,14 +21189,17 @@ function RaidEngine.EnsureDungeonHoverPad(x, floorY, z, hoverH, skipCeilingClamp
     local standOff = (NavEngine and NavEngine.GetCharacterStandOffset and NavEngine.GetCharacterStandOffset()) or 3.4
     local h = math.clamp(tonumber(hoverH) or tonumber(Config.DungeonHoverHeight) or 9.5, 6.5, 14.5)
     local hoverY = floorY + h
-    -- Ceiling clearance check for roofed Part 1 / archways (skipped in open Pillar hall so pillar bevels never slam hover pad to ground!)
+    -- Ceiling clearance check for roofed Part 1 / entry archways (excludes Lion Statues & skips open Lion/Pillar halls so statue bevels NEVER drop the hover pad to the floor!)
     if not skipCeilingClamp then
+        local lvlH = RaidEngine.GetDungeonLevelFolder and RaidEngine.GetDungeonLevelFolder()
+        local dpH = lvlH and lvlH:FindFirstChild("DungeonPuzzle", true)
+        local extraEx = dpH and { dpH } or nil
         local ceilHit = NavEngine and NavEngine.RaycastSolidFloor
-            and NavEngine.RaycastSolidFloor(Vector3.new(x, floorY + 2.5, z), Vector3.new(0, 26.0, 0))
-        if ceilHit and ceilHit.Position then
+            and NavEngine.RaycastSolidFloor(Vector3.new(x, floorY + 2.5, z), Vector3.new(0, 26.0, 0), extraEx)
+        if ceilHit and ceilHit.Position and ceilHit.Position.Y >= (floorY + 12.0) then
             local maxSafeY = ceilHit.Position.Y - 4.8
             if maxSafeY < hoverY then
-                hoverY = math.max(floorY + standOff + 0.6, maxSafeY)
+                hoverY = math.max(floorY + 7.5, maxSafeY)
             end
         end
     end
@@ -21087,8 +21431,9 @@ function RaidEngine.MoveOnDungeonFloor(destPos, stopDist, facePos, allowGlide)
     end
 
     -- Longer travel or gap-crossing: glide cleanly at your configured GlideSpeed (anti-snap & velocity matching handled inside DirectGlideTo)
-    local targetCF = (typeof(facePos) == "Vector3" and (facePos - gDest).Magnitude > 0.2)
-        and CFrame.new(gDest, Vector3.new(facePos.X, gDest.Y, facePos.Z))
+    local lookPt = (typeof(facePos) == "Vector3") and Vector3.new(facePos.X, gDest.Y, facePos.Z) or nil
+    local targetCF = (lookPt and (lookPt - gDest).Magnitude > 0.2)
+        and NavEngine.SafeLookAt(gDest, lookPt)
         or CFrame.new(gDest)
     NavEngine.NavigateTo(targetCF, true)
     NavEngine.RestoreCharacterPhysics()
@@ -21513,17 +21858,17 @@ function RaidEngine.StepLionStatuePuzzle(targetPos)
 
         if State.HRP and State.HRP.Anchored then State.HRP.Anchored = false end
         if useAirHover then
-            local hoverY = RaidEngine.EnsureDungeonHoverPad(myPos.X, hallFloorY, myPos.Z, lionHoverH)
+            local hoverY = RaidEngine.EnsureDungeonHoverPad(myPos.X, hallFloorY, myPos.Z, lionHoverH, true)
             local cur3D = (attPos - myPos).Magnitude
             if cur3D > maxAct3D or math.abs(myPos.Y - hoverY) > 2.6 then
                 local dirFromLion = Vector3.new(myPos.X - turnPos.X, 0, myPos.Z - turnPos.Z)
                 dirFromLion = (dirFromLion.Magnitude > 0.1) and dirFromLion.Unit or Vector3.new(1, 0, 0)
                 local rawStandAir = Vector3.new(turnPos.X, hoverY, turnPos.Z) + dirFromLion * 10.6
-                local standHoverY = RaidEngine.EnsureDungeonHoverPad(rawStandAir.X, hallFloorY, rawStandAir.Z, lionHoverH)
+                local standHoverY = RaidEngine.EnsureDungeonHoverPad(rawStandAir.X, hallFloorY, rawStandAir.Z, lionHoverH, true)
                 local standAir = Vector3.new(rawStandAir.X, standHoverY, rawStandAir.Z)
                 RaidEngine.MoveOnDungeonFloor(standAir, 1.0, turnPos, true)
                 myPos = State.HRP and State.HRP.Position or myPos
-                RaidEngine.EnsureDungeonHoverPad(myPos.X, hallFloorY, myPos.Z, lionHoverH)
+                RaidEngine.EnsureDungeonHoverPad(myPos.X, hallFloorY, myPos.Z, lionHoverH, true)
                 cur3D = (attPos - myPos).Magnitude
                 if cur3D > maxAct3D + 0.6 then
                     return 0.08
@@ -22419,8 +22764,8 @@ function RaidEngine.StepLionStatuePuzzle(targetPos)
             local pushSideZ = bestLion.pos.Z - pushDir.Z * 11.4
             local standY = floorY + standOff + 0.25
             if useAirPush then
-                -- Use the ceiling-clamped hover height directly above the push face so Part 1 ceiling NEVER jams HRP!
-                standY = RaidEngine.EnsureDungeonHoverPad(pushSideX, floorY, pushSideZ, lionHoverH)
+                -- Open Lion Hall (verified OPEN_SKY above LionTiles): keep hover pad rock-solid at floorY + lionHoverH (GoodPillars.txt behavior, zero statue-overhang drops!)
+                standY = RaidEngine.EnsureDungeonHoverPad(pushSideX, floorY, pushSideZ, lionHoverH, true)
             else
                 RaidEngine.ClearDungeonHoverPad()
             end
@@ -22451,30 +22796,30 @@ function RaidEngine.StepLionStatuePuzzle(targetPos)
                     local perp = Vector3.new(-pushDir.Z, 0, pushDir.X)
                     local sideSign = (toMe:Dot(perp) >= 0) and 1 or -1
                     local rawFlank = lionFloor + perp * (sideSign * 18.5) - pushDir * 11.4
-                    local flankY = useAirPush and RaidEngine.EnsureDungeonHoverPad(rawFlank.X, floorY, rawFlank.Z, lionHoverH) or standY
+                    local flankY = useAirPush and RaidEngine.EnsureDungeonHoverPad(rawFlank.X, floorY, rawFlank.Z, lionHoverH, true) or standY
                     local flankPos = Vector3.new(rawFlank.X, flankY, rawFlank.Z)
                     RaidEngine.MoveOnDungeonFloor(flankPos, 3.0, pushSidePos, true)
                 end
                 if useAirPush then
-                    standY = RaidEngine.EnsureDungeonHoverPad(pushSidePos.X, floorY, pushSidePos.Z, lionHoverH)
+                    standY = RaidEngine.EnsureDungeonHoverPad(pushSidePos.X, floorY, pushSidePos.Z, lionHoverH, true)
                     pushSidePos = Vector3.new(pushSidePos.X, standY, pushSidePos.Z)
                     lionFloor = Vector3.new(bestLion.pos.X, standY, bestLion.pos.Z)
                 end
                 RaidEngine.MoveOnDungeonFloor(pushSidePos, 1.8, lionFloor, true)
                 if useAirPush and State.HRP then
-                    RaidEngine.EnsureDungeonHoverPad(State.HRP.Position.X, floorY, State.HRP.Position.Z, lionHoverH)
+                    RaidEngine.EnsureDungeonHoverPad(State.HRP.Position.X, floorY, State.HRP.Position.Z, lionHoverH, true)
                 end
                 return 0.06
             end
 
             -- Positioned squarely at the push face: press continuously into the lion using pure Humanoid:Move(pushDir, false)
-            -- When Air Hover is ON, the invisible air-pad tracks directly under our feet at clamped standY (Running state, inside ReachHeight=15!)
+            -- When Air Hover is ON, the invisible air-pad tracks directly under our feet at floorY + lionHoverH (Running state, inside ReachHeight=15!)
             NavEngine.RestoreCharacterPhysics()
             if State.HRP.Anchored then State.HRP.Anchored = false end
             State.Humanoid.PlatformStand = false
             State.Humanoid.AutoRotate = true
             if useAirPush and State.HRP then
-                standY = RaidEngine.EnsureDungeonHoverPad(State.HRP.Position.X, floorY, State.HRP.Position.Z, lionHoverH)
+                standY = RaidEngine.EnsureDungeonHoverPad(State.HRP.Position.X, floorY, State.HRP.Position.Z, lionHoverH, true)
                 if State.HRP.Position.Y < (standY - 1.5) then
                     State.HRP.CFrame = CFrame.new(State.HRP.Position.X, standY, State.HRP.Position.Z)
                     State.HRP.AssemblyLinearVelocity = Vector3.zero
@@ -22482,7 +22827,7 @@ function RaidEngine.StepLionStatuePuzzle(targetPos)
             end
             -- Snap orientation to face the lion cleanly before pressing in
             pcall(function()
-                State.HRP.CFrame = CFrame.new(State.HRP.Position, Vector3.new(lionFloor.X, State.HRP.Position.Y, lionFloor.Z))
+                State.HRP.CFrame = NavEngine.SafeLookAt(State.HRP.Position, Vector3.new(lionFloor.X, State.HRP.Position.Y, lionFloor.Z), State.HRP.CFrame)
             end)
 
             local startLionPos = bestLion.part.Position
@@ -22502,7 +22847,7 @@ function RaidEngine.StepLionStatuePuzzle(targetPos)
                     break
                 end
                 if useAirPush then
-                    RaidEngine.EnsureDungeonHoverPad(State.HRP.Position.X, floorY, State.HRP.Position.Z, lionHoverH)
+                    RaidEngine.EnsureDungeonHoverPad(State.HRP.Position.X, floorY, State.HRP.Position.Z, lionHoverH, true)
                 end
                 if State.HRP.Anchored then State.HRP.Anchored = false end
                 State.Humanoid.PlatformStand = false
@@ -23463,6 +23808,7 @@ function RaidEngine.MineEclipseTempleRocks()
     if RaidEngine.DungeonMineRunId ~= runId then
         RaidEngine.DungeonMineRunId = runId
         RaidEngine.DungeonMineStartAt = nil
+        RaidEngine.DungeonHardcoreStep9At = nil
         RaidEngine.DungeonMineFinalSweep = false
         RaidEngine.DungeonFinalSweepSet = {}
         RaidEngine.DungeonFinalSweepStartAt = 0
@@ -23474,6 +23820,31 @@ function RaidEngine.MineEclipseTempleRocks()
         RaidEngine.DungeonRockSkip = {}
         RaidEngine.DungeonMineAnchor = nil
         RaidEngine.DungeonRockTrack = nil
+    end
+
+    local function finishCaveAndGoToBoss()
+        RaidEngine.DungeonRocksDoneRun = runId
+        RaidEngine.DungeonMineAnchor = nil
+        RaidEngine.DungeonRockTrack = nil
+        RaidEngine.DungeonMineFinalSweep = false
+        RaidEngine.DungeonFinalSweepSet = {}
+        RaidEngine.DungeonInitSnapshotSet = nil
+        if Config.DungeonCombatLoadout and Config.DungeonCombatLoadout ~= "Disabled" then
+            RaidEngine.SwitchDungeonLoadout(Config.DungeonCombatLoadout, "BossCombat")
+        end
+        CombatEngine.EnsureWeaponEquipped()
+    end
+
+    -- Track Step 9 entry time & enforce Hardcore (Tier 5) 4:55 (295s) Sandstorm mining cap before Door_C / Greedy Cey / mining (skipped if Hardcore 'Mine All Rocks' toggle is ON or in 'Mine Only')
+    if not RaidEngine.DungeonHardcoreStep9At then
+        RaidEngine.DungeonHardcoreStep9At = os.clock()
+    end
+    local isHardcoreRun, hcRemSec, hcTimeStopped = RaidEngine.GetHardcoreSandstormStatus()
+    local mineAllOnce = isHardcoreRun and (not mineOnly) and (Config.DungeonHardcoreMineAllRocks == true)
+    if isHardcoreRun and not mineOnly and not mineAllOnce and not hcTimeStopped and hcRemSec ~= nil and hcRemSec <= 5.0 then
+        RaidEngine.Notify("Hardcore Sandstorm", "4:55 mining cap reached -> Heading into Eclipse Arena before Sandstorm!", 3.5)
+        finishCaveAndGoToBoss()
+        return false
     end
 
     local rocksRoot = workspace:FindFirstChild("Rocks")
@@ -23575,7 +23946,8 @@ function RaidEngine.MineEclipseTempleRocks()
     local filterMode = tostring(Config.DungeonMineRockFilter or "All (Eclipse Rock + Moon Stone)")
     local wantedSet, wantedCount = RaidEngine.GetDungeonWantedOreSet()
     local peekMode = tostring(Config.DungeonOrePeekMode or "Peek Eclipse / Mine Moon Stone Normally")
-    local peekEnabled = (Config.DungeonOrePeekEnabled == true) and (wantedCount > 0)
+    -- Hardcore (Tier 5) has `Rocks heal: NO`, so Ore Peek skipping cannot regenerate cracked rocks — auto-bypass on Hardcore!
+    local peekEnabled = (not mineAllOnce) and (not isHardcoreRun) and (Config.DungeonOrePeekEnabled == true) and (wantedCount > 0)
     RaidEngine.DungeonRockSkip = RaidEngine.DungeonRockSkip or {}
     RaidEngine.DungeonBrokenRockIds = RaidEngine.DungeonBrokenRockIds or {}
 
@@ -23646,18 +24018,6 @@ function RaidEngine.MineEclipseTempleRocks()
         end
         return #matches > 0, matches
     end
-    local function finishCaveAndGoToBoss()
-        RaidEngine.DungeonRocksDoneRun = runId
-        RaidEngine.DungeonMineAnchor = nil
-        RaidEngine.DungeonRockTrack = nil
-        RaidEngine.DungeonMineFinalSweep = false
-        RaidEngine.DungeonFinalSweepSet = {}
-        RaidEngine.DungeonInitSnapshotSet = nil
-        if Config.DungeonCombatLoadout and Config.DungeonCombatLoadout ~= "Disabled" then
-            RaidEngine.SwitchDungeonLoadout(Config.DungeonCombatLoadout, "BossCombat")
-        end
-        CombatEngine.EnsureWeaponEquipped()
-    end
 
     -- Detect if our previously locked rock just finished breaking so goal counters stay exact!
     do
@@ -23701,31 +24061,63 @@ function RaidEngine.MineEclipseTempleRocks()
 
     local aliveNodes = getAllAliveCaveNodes()
 
-    -- Check Pre-Boss Cave Duration / Target Goal (ONLY in 'Mine & Complete Dungeon', NEVER in 'Mine Only (Stay in Cave)')
+    -- Check Pre-Boss Cave Duration / Target Goal (ONLY in 'Mine & Complete Dungeon', NEVER in 'Mine Only' or 'Mine All Rocks & Complete Dungeon')
+    -- On Hardcore (Tier 5), automatically cap 'Mine & Complete Dungeon' to 4:55 (295s, leaving 5s before the 5:00 Sandstorm deadline)!
     local maxMin = tonumber(Config.DungeonMineMaxMinutes) or 0
     local goalCnt = math.floor(tonumber(Config.DungeonMineGoalCount) or 0)
     local elapsedSec = math.max(0, now - (RaidEngine.DungeonMineStartAt or now))
+    local elapsedStep9 = math.max(0, now - (RaidEngine.DungeonHardcoreStep9At or now))
+    local hcEnforceCap = isHardcoreRun and (not mineOnly) and (not mineAllOnce) and (not hcTimeStopped)
+    local effectiveMaxSec = (maxMin > 0) and (maxMin * 60.0) or 0
+    if hcEnforceCap then
+        effectiveMaxSec = (effectiveMaxSec > 0) and math.min(effectiveMaxSec, 295.0) or 295.0
+    end
+    local hcHitCap = hcEnforceCap and ((hcRemSec ~= nil and hcRemSec <= 5.0) or (elapsedStep9 >= 295.0))
+    local hcUrgent = hcEnforceCap and ((hcRemSec ~= nil and hcRemSec <= 12.0) or (elapsedStep9 >= 288.0))
     local curGoalVal = peekEnabled and (RaidEngine.DungeonCaveWantedBroken or 0) or (RaidEngine.DungeonCaveBrokenTotal or 0)
 
-    -- Safety fallback if user set BOTH Duration = 0 AND Goal = 0 in 'Mine & Complete Dungeon': snapshot initial cave rocks once so it never loops infinitely!
-    if not mineOnly and maxMin <= 0 and goalCnt <= 0 and not RaidEngine.DungeonInitSnapshotSet then
-        RaidEngine.DungeonInitSnapshotSet = {}
+    -- Snapshot initial standing rocks once for 'Mine All Rocks' (or if user set BOTH Duration = 0 AND Goal = 0 in 'Mine & Complete Dungeon')
+    -- Allow 1.0s settle after first rock streams in so deeper cave rocks finish replicating under StreamingEnabled!
+    if (not mineOnly) and (mineAllOnce or (maxMin <= 0 and goalCnt <= 0)) and not RaidEngine.DungeonInitSnapshotSet then
+        local snap = {}
+        local snapCount = 0
         for _, rec in ipairs(aliveNodes) do
             if rockMatchesFilter(rec.rock) then
-                RaidEngine.DungeonInitSnapshotSet[rec.rock] = true
+                snap[rec.rock] = true
+                snapCount = snapCount + 1
             end
+        end
+        if snapCount > 0 then
+            if not RaidEngine.DungeonSnapFirstSeenAt then
+                RaidEngine.DungeonSnapFirstSeenAt = now
+            end
+            if (now - RaidEngine.DungeonSnapFirstSeenAt) >= 1.0 then
+                RaidEngine.DungeonInitSnapshotSet = snap
+                RaidEngine.DungeonSnapFirstSeenAt = nil
+            else
+                RaidEngine.DungeonStatusText = string.format("Pre-Boss Cave: Streaming rocks (%d found)...", snapCount)
+                RaidEngine.StatusText = RaidEngine.DungeonStatusText
+                return true, 0.20
+            end
+        elseif (now - (RaidEngine.DungeonMineStartAt or now)) >= 4.0 then
+            RaidEngine.DungeonInitSnapshotSet = snap
+            RaidEngine.DungeonSnapFirstSeenAt = nil
+        else
+            RaidEngine.DungeonStatusText = "Pre-Boss Cave (All Rocks): Waiting for rocks to stream..."
+            RaidEngine.StatusText = RaidEngine.DungeonStatusText
+            return true, 0.20
         end
     end
 
-    if not mineOnly and not RaidEngine.DungeonMineFinalSweep then
-        local hitTime = (maxMin > 0) and (elapsedSec >= maxMin * 60.0)
+    if (not mineOnly) and (not mineAllOnce) and not RaidEngine.DungeonMineFinalSweep then
+        local hitTime = ((effectiveMaxSec > 0) and (elapsedSec >= effectiveMaxSec)) or hcHitCap
         local hitCount = (goalCnt > 0) and (curGoalVal >= goalCnt)
         if hitTime or hitCount then
-            -- If we are currently mid-break on an already-damaged Moon Stone or confirmed-wanted rock, finish breaking it first!
+            -- If we are currently mid-break on an already-damaged Moon Stone or confirmed-wanted rock, finish breaking it first (skipped if Hardcore 5:00 deadline is imminent!)
             local curA = RaidEngine.DungeonMineAnchor
             local curARock = curA and curA.rock
             local keepFinishingCur = false
-            if curARock and curARock.Parent and curARock:IsDescendantOf(caveFolder) and RaidEngine.DungeonRockSkip[curARock] == nil then
+            if (not hcUrgent) and curARock and curARock.Parent and curARock:IsDescendantOf(caveFolder) and RaidEngine.DungeonRockSkip[curARock] == nil then
                 local cHp = tonumber(curARock:GetAttribute("Health")) or 0
                 local cMax = tonumber(curARock:GetAttribute("MaxHealth")) or 0
                 if cHp > 0 and ((isMoonNode(curARock) and cMax > 0 and cHp < cMax * 0.999) or curA.confirmedWanted == true) then
@@ -23733,7 +24125,7 @@ function RaidEngine.MineEclipseTempleRocks()
                 end
             end
             if not keepFinishingCur then
-                if Config.DungeonMineFinishEclipseBeforeBoss ~= false then
+                if (not hcUrgent) and Config.DungeonMineFinishEclipseBeforeBoss ~= false then
                     -- Phase 2: Snapshot all currently standing Eclipse Rocks (ignoring future respawns!) and break them without peeking before Boss!
                     local sweepSet = {}
                     local sweepCount = 0
@@ -23761,6 +24153,9 @@ function RaidEngine.MineEclipseTempleRocks()
                         return false
                     end
                 else
+                    if hcHitCap then
+                        RaidEngine.Notify("Hardcore Sandstorm", "4:55 mining cap reached -> Heading into Eclipse Arena before Sandstorm!", 3.5)
+                    end
                     finishCaveAndGoToBoss()
                     return false
                 end
@@ -23768,8 +24163,11 @@ function RaidEngine.MineEclipseTempleRocks()
         end
     end
 
-    -- Final Sweep safety ceiling (75s max so infinite glitches can never trap the run; skipped in Mine Only!)
-    if (not mineOnly) and RaidEngine.DungeonMineFinalSweep and (now - (RaidEngine.DungeonFinalSweepStartAt or now)) >= 75.0 then
+    -- Final Sweep safety ceiling (75s max, or immediately at Hardcore 4:55 Sandstorm cap; skipped in Mine Only!)
+    if (not mineOnly) and RaidEngine.DungeonMineFinalSweep and ((now - (RaidEngine.DungeonFinalSweepStartAt or now)) >= 75.0 or hcHitCap) then
+        if hcHitCap then
+            RaidEngine.Notify("Hardcore Sandstorm", "4:55 mining cap reached during Final Sweep -> Heading into Eclipse Arena!", 3.5)
+        end
         finishCaveAndGoToBoss()
         return false
     end
@@ -23912,17 +24310,20 @@ function RaidEngine.MineEclipseTempleRocks()
             finishCaveAndGoToBoss()
             return false
         end
-        if mineOnly or hasHealingPeekSkip or (maxMin > 0) or (goalCnt > 0) then
+        if (not mineAllOnce) and (mineOnly or hasHealingPeekSkip or (maxMin > 0) or (goalCnt > 0)) then
             -- Still inside active timed/goal/infinite cave session waiting for skipped/respawning rocks to heal!
             local defendedW, defDelayW = RaidEngine.DefendCloseDungeonMob(14.0)
             if defendedW then return true, defDelayW end
-            local remStr = (maxMin > 0 and not mineOnly) and string.format(" (%.0fs left)", math.max(0, maxMin * 60.0 - elapsedSec)) or ""
+            local remLeft = (hcEnforceCap and hcRemSec ~= nil)
+                and math.max(0, hcRemSec - 5.0)
+                or ((effectiveMaxSec > 0) and math.max(0, effectiveMaxSec - elapsedSec) or nil)
+            local remStr = (remLeft ~= nil and not mineOnly) and string.format(" (%.0fs left)", remLeft) or ""
             local cavePrefix = mineOnly and "Pre-Boss Cave (Infinite): " or "Pre-Boss Cave: "
             RaidEngine.DungeonStatusText = cavePrefix .. (hasHealingPeekSkip and "Waiting for Eclipse Rock regen..." or "Waiting for rock respawn...") .. remStr
             RaidEngine.StatusText = RaidEngine.DungeonStatusText
             return true, 0.25
         end
-        -- Initial snapshot mode finished all standing rocks -> head to Boss!
+        -- Initial snapshot / 'Mine All Rocks' finished all standing rocks -> head to Boss!
         finishCaveAndGoToBoss()
         return false
     end
@@ -23982,16 +24383,25 @@ function RaidEngine.MineEclipseTempleRocks()
         else
             tagStr = string.format(" [Infinite · Broken: %d]", RaidEngine.DungeonCaveBrokenTotal or 0)
         end
+    elseif mineAllOnce then
+        local remAll = 0
+        for r in pairs(RaidEngine.DungeonInitSnapshotSet or {}) do
+            if r and r.Parent and (tonumber(r:GetAttribute("Health")) or 1) > 0 then remAll = remAll + 1 end
+        end
+        local stormStr = (isHardcoreRun and not hcTimeStopped and hcRemSec ~= nil)
+            and string.format(" · Storm %.0fs", math.max(0, hcRemSec))
+            or ""
+        tagStr = string.format(" [All Rocks: %d left%s]", remAll, stormStr)
     elseif RaidEngine.DungeonMineFinalSweep then
         local remSweep = 0
         for r in pairs(RaidEngine.DungeonFinalSweepSet or {}) do
             if r and r.Parent and (tonumber(r:GetAttribute("Health")) or 1) > 0 then remSweep = remSweep + 1 end
         end
         tagStr = string.format(" [Final Sweep: %d left]", remSweep)
-    elseif maxMin > 0 or goalCnt > 0 then
+    elseif effectiveMaxSec > 0 or goalCnt > 0 then
         local parts = {}
-        if maxMin > 0 then
-            table.insert(parts, string.format("%.1f/%.1fm", elapsedSec / 60.0, maxMin))
+        if effectiveMaxSec > 0 then
+            table.insert(parts, string.format("%.1f/%.1fm", elapsedSec / 60.0, effectiveMaxSec / 60.0))
         end
         if goalCnt > 0 then
             table.insert(parts, string.format("%d/%d", curGoalVal, goalCnt))
@@ -24846,7 +25256,10 @@ function RaidEngine.StepDungeonRun()
                     RaidEngine.TrySellRunesAtDungeonCey(false)
                 end
                 if Config.DungeonAutoBuyPotions then
-                    RaidEngine.RestockAtDungeonCeyShop(RaidEngine.NeedsDungeonCeyRestock(false), false)
+                    local boughtStep9, ceyState9 = RaidEngine.RestockAtDungeonCeyShop(RaidEngine.NeedsDungeonCeyRestock(false), false)
+                    if boughtStep9 or ceyState9 == "waiting_stream" then
+                        return 0.20
+                    end
                 end
             end
             if RaidEngine.IsDungeonMineOnlyMode() then
@@ -24983,7 +25396,7 @@ function RaidEngine.StepDungeonRun()
                     end
                 end
                 if State.HRP then
-                    State.HRP.CFrame = CFrame.new(abovePos, Vector3.new(attPos.X, abovePos.Y, attPos.Z))
+                    State.HRP.CFrame = NavEngine.SafeLookAt(abovePos, Vector3.new(attPos.X, abovePos.Y, attPos.Z), State.HRP.CFrame)
                     State.HRP.AssemblyLinearVelocity = Vector3.zero
                     State.HRP.AssemblyAngularVelocity = Vector3.zero
                 end
@@ -25029,7 +25442,7 @@ function RaidEngine.StepDungeonRun()
                     end
                 end
                 if State.HRP then
-                    State.HRP.CFrame = CFrame.new(State.HRP.Position, Vector3.new(attPos.X, State.HRP.Position.Y, attPos.Z))
+                    State.HRP.CFrame = NavEngine.SafeLookAt(State.HRP.Position, Vector3.new(attPos.X, State.HRP.Position.Y, attPos.Z), State.HRP.CFrame)
                 end
                 local acted, changed = RaidEngine.TriggerDungeonPrompt(prompt, 0.55, false)
                 if acted and not changed and prompt.Parent and prompt.Enabled then
@@ -25144,9 +25557,9 @@ task.spawn(function()
         local inLobby = RaidEngine.IsInAbyssLobby()
         local inDungeonRun = RaidEngine.IsInDungeonRun()
         -- Strictly isolate AutoDungeon vs AutoRaid inside active runs so turning either OFF stops immediately!
-        local activeAuto = inDungeonRun and (Config.AutoDungeon == true)
-            or (inRun and (Config.AutoRaid == true))
-            or ((not inRun) and (Config.AutoRaid == true or Config.AutoDungeon == true))
+        local activeAuto = if inDungeonRun then (Config.AutoDungeon == true)
+            elseif inRun then (Config.AutoRaid == true)
+            else (Config.AutoRaid == true or Config.AutoDungeon == true)
         State.IsInRaid = (activeAuto and inRun) or false
         if not inDungeonRun or not Config.AutoDungeon then
             RaidEngine.DungeonSuppressAttack = false
@@ -25776,7 +26189,8 @@ task.spawn(function()
                 pcall(NavEngine.StopNaturalWalk)
             end
             RaidEngine.AsuraState = "IDLE"
-            if RaidEngine.RecoveringHP or RaidEngine.SkyAnchorCF then
+            if RaidEngine.RecoveringHP or RaidEngine.SkyAnchorCF or RaidEngine.StrandedAnchored then
+                RaidEngine.StrandedAnchored = false
                 RaidEngine.ClearHealAnchor(true)
             end
             State.IsInRaid = false
@@ -26041,9 +26455,11 @@ function RaidEngine.StepMultiActivityOrchestrator()
                     RaidEngine.MultiActGuildPostResetAt = now
                 end
                 if (now - waitSince) >= (waitLimitMin * 60) then
+                    local okSrvG, srvNowG = pcall(function() return workspace:GetServerTimeNow() end)
+                    local refNowG = (okSrvG and type(srvNowG) == "number") and srvNowG or os.time()
                     Config.MultiActGuildDoneDay = gb.curDay
-                    Config.MultiActGuildDoneUntil = math.max(tonumber(Config.MultiActGuildDoneUntil) or 0, math.floor(gb.nextResetAt or os.time()))
-                    Config.MultiActLastGuildLeaveAt = os.time()
+                    Config.MultiActGuildDoneUntil = math.max(tonumber(Config.MultiActGuildDoneUntil) or 0, math.floor(gb.nextResetAt or refNowG))
+                    Config.MultiActLastGuildLeaveAt = math.floor(refNowG)
                     RaidEngine.MultiActGuildArrivedAt = nil
                     RaidEngine.MultiActGuildPostResetAt = nil
                     if ConfigManager and type(ConfigManager.Save) == "function" then pcall(ConfigManager.Save) end
@@ -26215,6 +26631,7 @@ function RaidEngine.StepMultiActivityOrchestrator()
             if (now - (RaidEngine.LastMultiActSwitchAt or 0)) >= 6.0 then
                 RaidEngine.LastMultiActSwitchAt = now
                 pcall(RaidEngine.RunPreRunIslandMaintenance, false)
+                if not ScriptRunning or _G.__TheForge_RunEpoch ~= MY_RUN_EPOCH or not Config.MultiActEnabled then return end
                 RaidEngine.Notify("Multi-Activity AFK", "Abyss opened (12h) -> Returning to Crimson Sakura Isles!", 3.5)
                 RaidEngine.FlushAndQueueTeleport()
                 if Remotes.TeleportToIsland then
@@ -26287,6 +26704,7 @@ function RaidEngine.StepMultiActivityOrchestrator()
             if (now - (RaidEngine.LastMultiActSwitchAt or 0)) >= 6.0 then
                 RaidEngine.LastMultiActSwitchAt = now
                 pcall(RaidEngine.RunPreRunIslandMaintenance, false)
+                if not ScriptRunning or _G.__TheForge_RunEpoch ~= MY_RUN_EPOCH or not Config.MultiActEnabled then return end
                 RaidEngine.Notify("Multi-Activity AFK", "Dungeons require Island 3+ -> Traveling to Crimson Sakura Isles!", 3.5)
                 RaidEngine.FlushAndQueueTeleport()
                 if Remotes.TeleportToIsland then
@@ -26932,8 +27350,8 @@ function MiscEngine.ApplyRemoveFog(enable)
     local Lighting = game:GetService("Lighting")
     if enable then
         if not Config.Fullbright then
-            MiscEngine.SavedFogProps.FogEnd = Lighting.FogEnd
-            MiscEngine.SavedFogProps.FogStart = Lighting.FogStart
+            if MiscEngine.SavedFogProps.FogEnd == nil then MiscEngine.SavedFogProps.FogEnd = Lighting.FogEnd end
+            if MiscEngine.SavedFogProps.FogStart == nil then MiscEngine.SavedFogProps.FogStart = Lighting.FogStart end
         end
         Lighting.FogStart = 0
         Lighting.FogEnd = 100000
@@ -26946,20 +27364,23 @@ function MiscEngine.ApplyRemoveFog(enable)
             end
         end
     else
-        if MiscEngine.SavedFogProps.FogEnd then Lighting.FogEnd = MiscEngine.SavedFogProps.FogEnd end
-        if MiscEngine.SavedFogProps.FogStart then Lighting.FogStart = MiscEngine.SavedFogProps.FogStart end
+        if MiscEngine.SavedFogProps.FogEnd ~= nil then Lighting.FogEnd = MiscEngine.SavedFogProps.FogEnd end
+        if MiscEngine.SavedFogProps.FogStart ~= nil then Lighting.FogStart = MiscEngine.SavedFogProps.FogStart end
         for inst, origDensity in pairs(MiscEngine.SavedFogProps) do
             if typeof(inst) == "Instance" and inst.Parent and inst:IsA("Atmosphere") then
                 pcall(function() inst.Density = origDensity end)
             end
         end
+        table.clear(MiscEngine.SavedFogProps)
     end
 end
 
 function MiscEngine.ApplyFpsBoost(enable)
     local Lighting = game:GetService("Lighting")
     if enable then
-        MiscEngine.SavedGfxProps.GlobalShadows = Lighting.GlobalShadows
+        if MiscEngine.SavedGfxProps.GlobalShadows == nil then
+            MiscEngine.SavedGfxProps.GlobalShadows = Lighting.GlobalShadows
+        end
         Lighting.GlobalShadows = false
         for _, d in ipairs(workspace:GetDescendants()) do
             if d:IsA("ParticleEmitter") or d:IsA("Trail") or d:IsA("Beam") then
@@ -26978,6 +27399,7 @@ function MiscEngine.ApplyFpsBoost(enable)
                 pcall(function() inst.Enabled = origEnabled end)
             end
         end
+        table.clear(MiscEngine.SavedGfxProps)
     end
 end
 
@@ -27009,7 +27431,21 @@ end
 MiscEngine.DefaultLoaderCode = 'loadstring(game:HttpGet("https://getaether.cc/loader.lua"))()'
 
 function MiscEngine.ResolveAutoExecPayload()
+    local custom = tostring(Config.AutoExecLoader or ""):match("^%s*(.-)%s*$")
+    local genv = (typeof(getgenv) == "function" and getgenv()) or nil
+    local genvLoader = (genv and type(genv.__AetherAutoExec) == "string") and genv.__AetherAutoExec:match("^%s*(.-)%s*$") or ""
     local innerCode = MiscEngine.DefaultLoaderCode
+    local srcLabel = "Aether Loader"
+    local function isTrustedLoaderUrl(u)
+        return type(u) == "string" and u:match("^https://([%w%-]+%.)?getaether%.cc/[%w%._/%-]+$") ~= nil
+    end
+    if isTrustedLoaderUrl(custom) then
+        innerCode = "loadstring(game:HttpGet(" .. string.format("%q", custom) .. "))()"
+        srcLabel = "Custom Loader"
+    elseif isTrustedLoaderUrl(genvLoader) then
+        innerCode = "loadstring(game:HttpGet(" .. string.format("%q", genvLoader) .. "))()"
+        srcLabel = "Global Loader"
+    end
     local wrapped = table.concat({
         "if not game:IsLoaded() then",
         "    pcall(function() game.Loaded:Wait() end)",
@@ -27023,7 +27459,7 @@ function MiscEngine.ResolveAutoExecPayload()
         "    if ok and type(fn) == 'function' then pcall(fn) end",
         "end)"
     }, "\n")
-    return wrapped, "Aether Loader"
+    return wrapped, srcLabel
 end
 
 function MiscEngine.QueueOnTeleportNow(showNotify)
@@ -27153,8 +27589,19 @@ function MiscEngine.ParsePrivateServerInput(rawInput)
         }
     end
 
-    -- 2. Full URL or Deep Link with privateServerLinkCode / linkCode
-    local parsedPlaceId = tonumber(s:match("/games/(%d+)")) or tonumber(s:match("[?&]placeId=(%d+)")) or defaultRootPlaceId
+    -- 2. Full URL or Deep Link with privateServerLinkCode / linkCode (restrict PlaceId strictly to known Forge PlaceIds!)
+    local rawPlaceStr = s:match("/games/(%d+)") or s:match("[?&]placeId=(%d+)")
+    local parsedPlaceId = defaultRootPlaceId
+    if rawPlaceStr and #rawPlaceStr <= 15 then
+        local numPid = tonumber(rawPlaceStr)
+        local knownForgePids = {
+            [76558904092080] = true, [129009554587176] = true, [131884594917121] = true,
+            [74414241680540] = true, [defaultRootPlaceId] = true, [game.PlaceId] = true,
+        }
+        if numPid and knownForgePids[numPid] then
+            parsedPlaceId = numPid
+        end
+    end
     local linkCode = s:match("[?&]privateServerLinkCode=([%w%-_]+)") or s:match("[?&]linkCode=([%w%-_]+)")
     if linkCode and linkCode ~= "" then
         return {
@@ -27165,9 +27612,9 @@ function MiscEngine.ParsePrivateServerInput(rawInput)
         }
     end
 
-    -- 3. Raw privateServerLinkCode (strip accidental whitespace/quotes)
+    -- 3. Raw privateServerLinkCode (strip accidental whitespace/quotes & validate strictly to prevent URI injection)
     local cleanCode = s:gsub("[%s\"']", "")
-    if cleanCode ~= "" then
+    if cleanCode:match("^[%w%-_]+$") then
         return {
             kind = "linkCode",
             placeId = defaultRootPlaceId,
@@ -27529,9 +27976,10 @@ end
 
 function WebhookEngine.FormatNumber(n)
     local num = math.floor(tonumber(n) or 0)
-    local str = tostring(num)
+    local sign = num < 0 and "-" or ""
+    local str = string.format("%.0f", math.abs(num))
     local formatted = str:reverse():gsub("(%d%d%d)", "%1,"):reverse()
-    return (formatted:gsub("^,", ""))
+    return sign .. (formatted:gsub("^,", ""))
 end
 
 function WebhookEngine.GetPlayerStats()
@@ -27614,7 +28062,7 @@ function WebhookEngine.BuildPingContent()
     if digits then
         return "<@" .. digits .. ">"
     end
-    return raw
+    return nil
 end
 
 function WebhookEngine.PostPayload(payload)
@@ -27630,8 +28078,9 @@ function WebhookEngine.PostPayload(payload)
         end
     end
     local url = tostring(Config.WebhookUrl or ""):match("^%s*(.-)%s*$")
-    if not url:match("^https?://") then
-        WebhookEngine.SetStatus("Webhook: Invalid URL", "Enter a valid Discord webhook URL")
+    if not url:match("^https://([%w%-]+%.)?discord%.com/api/webhooks/%d+/[%w%-_]+/?([?#].*)?$")
+        and not url:match("^https://([%w%-]+%.)?discordapp%.com/api/webhooks/%d+/[%w%-_]+/?([?#].*)?$") then
+        WebhookEngine.SetStatus("Webhook: Invalid URL", "Enter a valid https://discord.com/api/webhooks/... URL")
         return false, "Invalid URL"
     end
     local bodyOk, body = pcall(function()
@@ -27930,8 +28379,10 @@ function WebhookEngine.SendRaidRewardsReport(raidData, isTest)
         or (RaidEngine and RaidEngine.FormatModeLabel and RaidEngine.FormatModeLabel(Config.RaidMode))
         or tostring(Config.RaidMode or "Abyss / Tower")
     local modeStr = tostring(rawMode)
+    local isDungeonPlace = (RaidEngine and ((type(RaidEngine.IsInDungeonRun) == "function" and RaidEngine.IsInDungeonRun()) or RaidEngine.SeenDungeonRunThisPlace == true))
+        or (workspace:GetAttribute("DungeonTier") ~= nil)
     local isTowerOfHell = (string.lower(modeStr):find("tower of hell", 1, true) ~= nil)
-        or (RaidEngine and RaidEngine.RaidPlaceSet and RaidEngine.RaidPlaceSet[game.PlaceId] == true and workspace:GetAttribute("AbyssRun") ~= true and not (statsObj and statsObj.Floor))
+        or ((not isDungeonPlace) and RaidEngine and RaidEngine.RaidPlaceSet and RaidEngine.RaidPlaceSet[game.PlaceId] == true and workspace:GetAttribute("AbyssRun") ~= true and not (statsObj and statsObj.Floor))
 
     local hasWinFlag = type(raidData) == "table" and (
         raidData.RaidWon ~= nil
@@ -28108,9 +28559,17 @@ task.spawn(function()
                     end
                 end
 
-                if #gainedRare > 0 and (os.clock() - WebhookEngine.LastPostAt) >= 2.0 then
+                if #gainedRare > 0 then
+                    WebhookEngine.PendingRareOres = WebhookEngine.PendingRareOres or {}
+                    for _, entry in ipairs(gainedRare) do
+                        table.insert(WebhookEngine.PendingRareOres, entry)
+                    end
+                end
+                if WebhookEngine.PendingRareOres and #WebhookEngine.PendingRareOres > 0 and (os.clock() - WebhookEngine.LastPostAt) >= 2.0 then
+                    local batchToSend = WebhookEngine.PendingRareOres
+                    WebhookEngine.PendingRareOres = {}
                     task.spawn(function()
-                        WebhookEngine.SendRareOreAlert(gainedRare)
+                        WebhookEngine.SendRareOreAlert(batchToSend)
                     end)
                 end
 
@@ -29624,6 +30083,8 @@ function PotionEngine.EnsureCombatPotionFamilyStock(opts)
     if not State.HRP or not State.Humanoid or State.Humanoid.Health <= 0 then return 0, "settling" end
     if not Remotes.Purchase then return 0, "failed" end
 
+    State.IsBuyingHealthPotions = true
+    local okPotRun, resBought, resReason = pcall(function()
     local skipNotifyKey = opts.skipNotifyKey or "LastHealthPotSkipNotifyAt"
     local function notifyPotSkip(title, desc)
         PotionEngine.SetStatus(title, desc)
@@ -29697,7 +30158,7 @@ function PotionEngine.EnsureCombatPotionFamilyStock(opts)
             end
         end
         local streamWaitUntil = os.clock() + 2.5
-        while os.clock() < streamWaitUntil and ScriptRunning do
+        while os.clock() < streamWaitUntil and ScriptRunning and _G.__TheForge_RunEpoch == MY_RUN_EPOCH do
             topTierId, topTierStand, topTierInfo, blockedByCooldown = scanTopTierStand()
             if topTierId or blockedByCooldown then break end
             task.wait(0.2)
@@ -29765,14 +30226,13 @@ function PotionEngine.EnsureCombatPotionFamilyStock(opts)
     local qty = bestQty
 
     local waitT0 = os.clock()
-    while State.IsBuyingPotions and (os.clock() - waitT0) < 8.0 do
+    while State.IsBuyingPotions and ScriptRunning and _G.__TheForge_RunEpoch == MY_RUN_EPOCH and (os.clock() - waitT0) < 8.0 do
         task.wait(0.2)
     end
-    if State.IsBuyingPotions or State.IsMovingToRaidPad then
+    if not ScriptRunning or _G.__TheForge_RunEpoch ~= MY_RUN_EPOCH or State.IsBuyingPotions or State.IsMovingToRaidPad then
         return 0, "busy"
     end
 
-    State.IsBuyingHealthPotions = true
     local bought = 0
     local buyReason = "failed"
     pcall(function()
@@ -29865,8 +30325,13 @@ function PotionEngine.EnsureCombatPotionFamilyStock(opts)
             PotionEngine.SetStatus(shortLabel .. " Stand Unreachable", string.format("Stopped %.1f studs away from %s", dNow, tostring(bestInfo.name)))
         end
     end)
-    State.IsBuyingHealthPotions = false
     return bought, buyReason
+    end)
+    State.IsBuyingHealthPotions = false
+    if not okPotRun then
+        return 0, "failed"
+    end
+    return resBought or 0, resReason or "failed"
 end
 
 function PotionEngine.GetTopBuyableTierOwned(ids, fallbackFn)
@@ -30476,19 +30941,21 @@ function TeleportEngine.UnlockWaypoint(wpName, allowGlide)
 
     local function invokeUnlock()
         local invoked = false
-        pcall(function()
-            local KnitPkg = safeRequire(ReplicatedStorage.Shared.Packages.Knit)
-            local WS = KnitPkg.GetService("WaypointService")
-            if WS and type(WS.RequestUnlock) == "function" then
-                WS:RequestUnlock(wpName):await()
-                invoked = true
-            end
-        end)
-        if not invoked and Remotes.RequestUnlock then
+        if Remotes.RequestUnlock then
             pcall(function()
                 Remotes.RequestUnlock:InvokeServer(wpName)
                 invoked = true
             end)
+        end
+        if not invoked then
+            runAsGameThread(function()
+                local KnitPkg = safeRequire(ReplicatedStorage.Shared.Packages.Knit)
+                local WS = KnitPkg and KnitPkg.GetService("WaypointService")
+                if WS and type(WS.RequestUnlock) == "function" then
+                    WS:RequestUnlock(wpName):await()
+                    invoked = true
+                end
+            end, 2.5)
         end
         task.wait(0.25)
         return TeleportEngine.IsWaypointUnlocked(wpName)
@@ -30529,22 +30996,30 @@ function TeleportEngine.UnlockWaypoint(wpName, allowGlide)
 end
 
 function TeleportEngine.UnlockAllWaypoints()
+    if TeleportEngine.UnlockingAll then
+        return 0, 0, 0, 0
+    end
+    TeleportEngine.UnlockingAll = true
     local wps = TeleportEngine.GetWaypointsList()
     local unlockedNow = 0
     local already = 0
     local failed = 0
-    for _, wp in ipairs(wps) do
-        if wp.unlocked then
-            already = already + 1
-        else
-            local ok = TeleportEngine.UnlockWaypoint(wp.name, true)
-            if ok then
-                unlockedNow = unlockedNow + 1
+    pcall(function()
+        for _, wp in ipairs(wps) do
+            if not ScriptRunning or _G.__TheForge_RunEpoch ~= MY_RUN_EPOCH then break end
+            if wp.unlocked then
+                already = already + 1
             else
-                failed = failed + 1
+                local ok = TeleportEngine.UnlockWaypoint(wp.name, true)
+                if ok then
+                    unlockedNow = unlockedNow + 1
+                else
+                    failed = failed + 1
+                end
             end
         end
-    end
+    end)
+    TeleportEngine.UnlockingAll = false
     return unlockedNow, already, failed, #wps
 end
 
@@ -30669,12 +31144,14 @@ function TeleportEngine.TeleportToWaypoint(wpName, noGlideFallback, allowInBossA
         if invoked then
             -- Wait for BOTH actual arrival AND full WaypointService / WaypointController settlement (never bail early while PlayerTeleported is still in flight!)
             local wpPos = cf and cf.Position
+            local startPos = State.HRP and State.HRP.Position
             local waitStart = os.clock()
             local arrived = false
+            local gotTpEvent = false
             while (os.clock() - waitStart) < 5.0 do
                 task.wait(0.15)
                 if not wcRef then wcRef = TeleportEngine.GetWaypointController() end
-                local gotTpEvent = (TeleportEngine.PendingWaypointUntil or 0) > beforePendingUntil
+                gotTpEvent = gotTpEvent or ((TeleportEngine.PendingWaypointUntil or 0) > beforePendingUntil)
                 local pendingActive = (os.clock() < (TeleportEngine.PendingWaypointUntil or 0))
                 local wcActive = (wcRef ~= nil and wcRef.IsTeleporting == true)
                 local settled = (not pendingActive) and (not wcActive)
@@ -30692,7 +31169,11 @@ function TeleportEngine.TeleportToWaypoint(wpName, noGlideFallback, allowInBossA
             -- Never return control to the caller while a server teleport fade/move is still pending!
             TeleportEngine.WaitForWaypointSettlement(3.5)
             task.wait(0.15)
-            if not wpPos or (State.HRP and (State.HRP.Position - wpPos).Magnitude <= 75) then
+            if wpPos then
+                if State.HRP and (State.HRP.Position - wpPos).Magnitude <= 75 then
+                    arrived = true
+                end
+            elseif gotTpEvent or (startPos and State.HRP and (State.HRP.Position - startPos).Magnitude > 25) then
                 arrived = true
             end
             if arrived then
@@ -30834,7 +31315,7 @@ function TeleportEngine.GetMapLocations()
 end
 
 function NavEngine.ResolvePOICFrame(poiData)
-    if type(poiData) == "Vector3" then
+    if typeof(poiData) == "Vector3" then
         return CFrame.new(poiData)
     elseif typeof(poiData) == "CFrame" then
         return poiData
@@ -30919,7 +31400,7 @@ function RuneEngine.MatchesFocus(traitId, statKey, traitFocus)
     if traitFocus == "Explosion" then return tid:find("explosion") ~= nil or sk:find("explosion") ~= nil end
     if traitFocus == "Poison" then return tid:find("poison") ~= nil or sk:find("poison") ~= nil end
     if traitFocus == "LifeSteal (Drain)" then return tid:find("lifesteal") ~= nil or sk:find("lifesteal") ~= nil end
-    if traitFocus == "Critical Chance" then return tid:find("critical") ~= nil or sk:find("criticalchance") ~= nil end
+    if traitFocus == "Critical Chance" then return (sk:find("criticalchance") ~= nil) or (sk:find("damage") == nil and (tid:find("critical") ~= nil or sk:find("crit") ~= nil)) end
     if traitFocus == "Critical Damage" then return sk:find("criticaldamage") ~= nil end
     if traitFocus == "Attack Speed" then return tid:find("attackspeed") ~= nil or sk:find("attackspeed") ~= nil end
     if traitFocus == "Berserker" then return tid:find("berserker") ~= nil or sk:find("berserker") ~= nil end
@@ -31249,12 +31730,16 @@ function RuneEngine.UpdateInfoWindow()
         end
 
         if Remotes.RuneGetPriceInfo then
+            RuneEngine._PriceReqSeq = (RuneEngine._PriceReqSeq or 0) + 1
+            local reqSeq = RuneEngine._PriceReqSeq
             task.spawn(function()
                 local okP, priceVal = pcall(function()
                     return Remotes.RuneGetPriceInfo:InvokeServer(eq.GUID or eq.Name, chosen.guid, "Attach")
                 end)
+                if not ScriptRunning or _G.__TheForge_RunEpoch ~= MY_RUN_EPOCH then return end
                 if okP and type(priceVal) == "number" then
                     RuneEngine.PriceCache[cacheKey] = priceVal
+                    if RuneEngine._PriceReqSeq ~= reqSeq then return end
                     local pdNow = State.PlayerData or ResolvePlayerData()
                     local gNow = pdNow and pdNow.Data and tonumber(pdNow.Data.Gold) or 0
                     local need = math.max(0, priceVal - gNow)
@@ -31431,7 +31916,6 @@ function RuneEngine.BuildRuneSellCatalog()
     end
     table.sort(RuneEngine.RuneSellTypes)
 end
-RuneEngine.BuildRuneSellCatalog()
 
 function RuneEngine.IsRuneKept(runeId, guid)
     if not runeId then return true end
@@ -31469,6 +31953,7 @@ RuneEngine.FallbackIdToDisplayName = {
     Poison_T1 = "Venom Crumb", Poison_T2 = "Venom Crumb II", Poison_T3 = "Venom Crumb III",
     Shield_T1 = "Ward Patch", Shield_T2 = "Ward Patch II", Shield_T3 = "Ward Patch III",
 }
+RuneEngine.BuildRuneSellCatalog()
 RuneEngine.FallbackExtraTraitsByType = {
     Weapon = { "Attack Speed", "Critical Chance", "Critical Damage", "Fracture", "Lethality", "Moon Knight" },
     Armor = { "Endurance", "Phase", "Stride", "Surge", "Swiftness", "Vitality" },
@@ -32554,8 +33039,14 @@ function EnhanceEngine.BuildMedalPicks(eq, maxGoalPct)
                     if previewFn then
                         local okP, resP = pcall(function() return previewFn:InvokeServer(eq.GUID, picks, seal) end)
                         if okP and type(resP) == "table" then
-                            curFinal = tonumber(resP.Final) or curFinal
+                            local nextFinal = tonumber(resP.Final) or curFinal
+                            if nextFinal <= curFinal then
+                                picks[mName] = (picks[mName] > 1) and (picks[mName] - 1) or nil
+                                break
+                            end
+                            curFinal = nextFinal
                         else
+                            picks[mName] = (picks[mName] > 1) and (picks[mName] - 1) or nil
                             break
                         end
                     else
@@ -32761,6 +33252,7 @@ function EnhanceEngine.EnsureAtEnhancerStall()
         return true
     end
 
+    local prevEnhancing = State.IsEnhancing
     State.IsEnhancing = true
     pcall(function()
         EnhanceEngine.SetStatus("Moving to Enhancer Stall", "Gliding outside the Enhancing stall...")
@@ -32786,7 +33278,7 @@ function EnhanceEngine.EnsureAtEnhancerStall()
         end
         task.wait(0.15)
     end)
-    State.IsEnhancing = false
+    if not prevEnhancing then State.IsEnhancing = false end
     return State.HRP ~= nil and (State.HRP.Position - npcPos).Magnitude <= 19.5
 end
 
@@ -32798,34 +33290,38 @@ function EnhanceEngine.EnhanceOnce(isManual)
         return false, "EnhanceService unavailable"
     end
 
-    local eq, lbl = EnhanceEngine.ResolveTargetEquipment()
-    if not eq then
-        EnhanceEngine.SetStatus("Enhancer: No Equipment", "Equip or craft a weapon or armor first")
-        return false, "No equipment"
-    end
-
-    local curLvl = tonumber(eq.Upgrade) or 0
-    local targetLvl = math.clamp(math.floor(tonumber(Config.EnhanceTargetLevel) or 9), 1, 9)
-    if curLvl >= targetLvl or curLvl >= 9 then
-        EnhanceEngine.SetStatus(
-            string.format("Target Reached (+%d)", curLvl),
-            tostring(eq.Type or eq.Name) .. " is already +" .. tostring(curLvl)
-        )
-        return false, "Target reached"
-    end
-
-    local _, canAfford, reqMsg = EnhanceEngine.CheckRequirements(eq)
-    if not canAfford then
-        EnhanceEngine.SetStatus("Enhancer: Waiting Resources", reqMsg)
-        if isManual then Notify("Auto Enhancer", reqMsg, 3.0) end
-        return false, reqMsg
-    end
-
     EnhanceEngine.IsEnhancing = true
+    State.IsEnhancing = true
     local enhancedOk = false
     local outcomeMsg = "Failed"
 
     pcall(function()
+        local eq, lbl = EnhanceEngine.ResolveTargetEquipment()
+        if not eq then
+            EnhanceEngine.SetStatus("Enhancer: No Equipment", "Equip or craft a weapon or armor first")
+            outcomeMsg = "No equipment"
+            return
+        end
+
+        local curLvl = tonumber(eq.Upgrade) or 0
+        local targetLvl = math.clamp(math.floor(tonumber(Config.EnhanceTargetLevel) or 9), 1, 9)
+        if curLvl >= targetLvl or curLvl >= 9 then
+            EnhanceEngine.SetStatus(
+                string.format("Target Reached (+%d)", curLvl),
+                tostring(eq.Type or eq.Name) .. " is already +" .. tostring(curLvl)
+            )
+            outcomeMsg = "Target reached"
+            return
+        end
+
+        local _, canAfford, reqMsg = EnhanceEngine.CheckRequirements(eq)
+        if not canAfford then
+            EnhanceEngine.SetStatus("Enhancer: Waiting Resources", reqMsg)
+            if isManual then Notify("Auto Enhancer", reqMsg, 3.0) end
+            outcomeMsg = reqMsg
+            return
+        end
+
         local picks, seal = EnhanceEngine.BuildMedalPicks(eq, 100)
         local finalChance = 100
         if Remotes.EnhancePreviewChance then
@@ -32844,7 +33340,12 @@ function EnhanceEngine.EnhanceOnce(isManual)
         end
 
         -- Bring player cleanly outside the Enhancing stall before enhancing (no dialogue / NPC interaction needed)
-        EnhanceEngine.EnsureAtEnhancerStall()
+        if not EnhanceEngine.EnsureAtEnhancerStall() then
+            outcomeMsg = "Could not reach Enhancer stall"
+            EnhanceEngine.SetStatus("Enhance Blocked", outcomeMsg)
+            if isManual then Notify("Auto Enhancer", outcomeMsg, 3.0) end
+            return
+        end
 
         local okEnh, res = pcall(function()
             return Remotes.EnhanceEquipment:InvokeServer(eq.GUID, picks, seal)
@@ -32872,37 +33373,45 @@ function EnhanceEngine.EnhanceOnce(isManual)
     end)
 
     EnhanceEngine.IsEnhancing = false
+    State.IsEnhancing = false
     task.delay(0.25, EnhanceEngine.RefreshPreview)
     return enhancedOk, outcomeMsg
 end
 
 function EnhanceEngine.EnhanceBatchToTarget()
-    if EnhanceEngine.IsEnhancing then return end
+    if EnhanceEngine.IsEnhancing or EnhanceEngine.BatchRunning then return end
+    EnhanceEngine.BatchRunning = true
     EnhanceEngine.StopBatch = false
-    local eq = select(1, EnhanceEngine.ResolveTargetEquipment())
-    if not eq then
-        Notify("Auto Enhancer", "No weapon or armor found to enhance!", 3.0)
-        return
-    end
-    EnhanceEngine.EnsureAtEnhancerStall()
-    local targetLvl = math.clamp(math.floor(tonumber(Config.EnhanceTargetLevel) or 9), 1, 9)
-    for _ = 1, 60 do
-        if not ScriptRunning or EnhanceEngine.StopBatch then break end
-        eq = select(1, EnhanceEngine.ResolveTargetEquipment())
-        if not eq or (tonumber(eq.Upgrade) or 0) >= targetLvl or (tonumber(eq.Upgrade) or 0) >= 9 then
-            break
+    pcall(function()
+        local eq = select(1, EnhanceEngine.ResolveTargetEquipment())
+        if not eq then
+            Notify("Auto Enhancer", "No weapon or armor found to enhance!", 3.0)
+            return
         end
-        local _, canAfford, reqMsg = EnhanceEngine.CheckRequirements(eq)
-        if not canAfford then
-            Notify("Auto Enhancer", reqMsg, 3.0)
-            break
+        if not EnhanceEngine.EnsureAtEnhancerStall() then
+            Notify("Auto Enhancer", "Could not reach Enhancer stall!", 3.0)
+            return
         end
-        local ok, msg = EnhanceEngine.EnhanceOnce(false)
-        if not ok and type(msg) == "string" and (msg:find("Chance", 1, true) or msg:find("Rejected", 1, true) or msg:find("Missing", 1, true) or msg:find("Need %$")) then
-            break
+        local targetLvl = math.clamp(math.floor(tonumber(Config.EnhanceTargetLevel) or 9), 1, 9)
+        for _ = 1, 60 do
+            if not ScriptRunning or _G.__TheForge_RunEpoch ~= MY_RUN_EPOCH or EnhanceEngine.StopBatch then break end
+            eq = select(1, EnhanceEngine.ResolveTargetEquipment())
+            if not eq or (tonumber(eq.Upgrade) or 0) >= targetLvl or (tonumber(eq.Upgrade) or 0) >= 9 then
+                break
+            end
+            local _, canAfford, reqMsg = EnhanceEngine.CheckRequirements(eq)
+            if not canAfford then
+                Notify("Auto Enhancer", reqMsg, 3.0)
+                break
+            end
+            local ok, msg = EnhanceEngine.EnhanceOnce(false)
+            if not ok and type(msg) == "string" and (msg:find("Chance", 1, true) or msg:find("Rejected", 1, true) or msg:find("Missing", 1, true) or msg:find("Need %$") or msg:find("stall", 1, true)) then
+                break
+            end
+            task.wait(0.45)
         end
-        task.wait(0.45)
-    end
+    end)
+    EnhanceEngine.BatchRunning = false
     EnhanceEngine.RefreshPreview()
 end
 
@@ -33512,7 +34021,8 @@ do
         local reservedHuntOres = ForgeEngine and type(ForgeEngine.GetReservedWeaponHuntOresMap) == "function"
             and ForgeEngine.GetReservedWeaponHuntOresMap() or {}
 
-        local stackSize = (vMod and type(vMod.Stack) == "function" and tonumber(vMod.Stack("Ore"))) or 50
+        local rawStack = vMod and type(vMod.Stack) == "function" and tonumber(vMod.Stack("Ore")) or nil
+        local stackSize = (rawStack and rawStack > 0) and rawStack or 50
         local remItems = math.max(0, totalCap - usedItems)
         local freeBoxes = math.max(0, capBoxes - usedBoxes)
 
@@ -34367,13 +34877,19 @@ function QuestEngine.InvokeProximityDialogueSilently(npcInst)
 end
 
 function QuestEngine.StopAll()
+    local wasActive = (QuestEngine.IsRunning == true) or (State.IsDoingQuestNpc == true)
     QuestEngine.CancelRequested = true
     State.IsDoingQuestNpc = false
-    if NavEngine then
-        NavEngine.ActiveGlideId = (NavEngine.ActiveGlideId or 0) + 1
-        pcall(NavEngine.RestoreCharacterPhysics)
+    if type(QuestEngine.RestoreSavedTargets) == "function" then
+        pcall(QuestEngine.RestoreSavedTargets, nil)
     end
-    QuestEngine.CloseDialogueCleanly()
+    if wasActive then
+        if NavEngine then
+            NavEngine.ActiveGlideId = (NavEngine.ActiveGlideId or 0) + 1
+            pcall(NavEngine.RestoreCharacterPhysics)
+        end
+        QuestEngine.CloseDialogueCleanly()
+    end
 end
 
 function QuestEngine.IsQuestCompleted(questObj)
@@ -34410,10 +34926,10 @@ function QuestEngine.ClaimQuestBoardRewards()
                         local prog = tonumber(entry.Progress) or 0
                         local goal = tonumber(entry.Goal) or 1
                         if goal > 0 and prog >= goal then
-                            local ok = pcall(function()
+                            local ok, res = pcall(function()
                                 return Remotes.QuestBoardClaimQuest:InvokeServer(tier, numIdx)
                             end)
-                            if ok then
+                            if ok and res ~= false and res ~= nil and (type(res) ~= "table" or (res.Success ~= false and res.success ~= false and res.Ok ~= false)) then
                                 claimed = claimed + 1
                                 task.wait(0.12)
                             end
@@ -34434,10 +34950,10 @@ function QuestEngine.ClaimQuestBoardRewards()
                 local numIdx = tonumber(idx)
                 local reqPts = type(cDef) == "table" and (tonumber(cDef.Points) or tonumber(cDef.RequiredPoints)) or nil
                 if numIdx and reqPts and pts >= reqPts and not chestsClaimed[numIdx] and not chestsClaimed[tostring(numIdx)] then
-                    local ok = pcall(function()
+                    local ok, res = pcall(function()
                         return Remotes.QuestBoardClaimChest:InvokeServer(numIdx)
                     end)
-                    if ok then
+                    if ok and res ~= false and res ~= nil and (type(res) ~= "table" or (res.Success ~= false and res.success ~= false and res.Ok ~= false)) then
                         claimed = claimed + 1
                         task.wait(0.12)
                     end
@@ -34459,10 +34975,12 @@ function QuestEngine.InteractAndRunCommands(npcInst, cmdList, checkQuestId, isMa
     if type(cmdList) == "string" then cmdList = { cmdList } end
     if type(cmdList) ~= "table" or #cmdList == 0 then return false end
 
+    local npcKey = tostring(npcInst.Name or "NPC")
     local now = os.clock()
     local runnable = {}
     for _, cmd in ipairs(cmdList) do
-        if type(cmd) == "string" and cmd ~= "" and (now - (QuestEngine.CommandCooldown[cmd] or 0)) >= 30.0 then
+        local cdKey = npcKey .. ":" .. tostring(cmd)
+        if type(cmd) == "string" and cmd ~= "" and (now - (QuestEngine.CommandCooldown[cdKey] or 0)) >= 30.0 then
             table.insert(runnable, cmd)
         end
     end
@@ -34508,7 +35026,7 @@ function QuestEngine.InteractAndRunCommands(npcInst, cmdList, checkQuestId, isMa
     end
     if not okNav or not State.HRP or (State.HRP.Position - npcPos).Magnitude > 14.0 then
         for _, cmd in ipairs(runnable) do
-            QuestEngine.CommandCooldown[cmd] = os.clock() + 90.0 -- Backoff unreachable NPC for 2 minutes
+            QuestEngine.CommandCooldown[npcKey .. ":" .. tostring(cmd)] = os.clock() + 90.0 -- Backoff unreachable NPC for 2 minutes
         end
         State.IsDoingQuestNpc = false
         return false
@@ -34521,7 +35039,7 @@ function QuestEngine.InteractAndRunCommands(npcInst, cmdList, checkQuestId, isMa
     -- Pass 1 (Clean, zero cutscene): run command(s) directly while standing next to NPC (does NOT lock dashing or camera)
     local anySuccess = false
     for _, cmd in ipairs(runnable) do
-        QuestEngine.CommandCooldown[cmd] = os.clock()
+        QuestEngine.CommandCooldown[npcKey .. ":" .. tostring(cmd)] = os.clock()
         local ok, res = pcall(function()
             return Remotes.DialogueRunCommand:InvokeServer(cmd)
         end)
@@ -34560,7 +35078,7 @@ function QuestEngine.InteractAndRunCommands(npcInst, cmdList, checkQuestId, isMa
     -- If the server rejected the quest (unmet prerequisite / already done), back off 5 min so we never loop back to this NPC
     if checkQuestId and not questAcquired then
         for _, cmd in ipairs(runnable) do
-            QuestEngine.CommandCooldown[cmd] = os.clock() + 270.0
+            QuestEngine.CommandCooldown[npcKey .. ":" .. tostring(cmd)] = os.clock() + 270.0
         end
         anySuccess = false
     end
@@ -35160,16 +35678,33 @@ if not ScriptRunning or _G.__TheForge_RunEpoch ~= MY_RUN_EPOCH then return end
 -- Re-clean any stale Shadow/DropdownSelect right before building Window (prevents overlapping-epoch dead UI!)
 -- Never destroys root Aether ScreenGui, ReopenButton, or Notification (Rules A & C).
 do
-    local uiParent = (typeof(gethui) == "function" and select(2, pcall(gethui))) or nil
-    for _, parent in ipairs({ uiParent, PlayerGui }) do
-        if parent then
-            local okCh, kids = pcall(function() return parent:GetChildren() end)
-            if okCh and type(kids) == "table" then
-                for _, ch in ipairs(kids) do
-                    if ch.Name == "Aether" or ch:GetAttribute("AetherUI") then
-                        for _, inner in ipairs(ch:GetChildren()) do
-                            if inner.Name == "Shadow" or inner.Name == "DropdownSelect" then
-                                pcall(function() inner:Destroy() end)
+    local okHuiW, huiResW = false, nil
+    if typeof(gethui) == "function" then
+        okHuiW, huiResW = pcall(gethui)
+    end
+    local uiParent = (okHuiW and typeof(huiResW) == "Instance") and huiResW or nil
+    if not uiParent then
+        local okCgW, cgResW = pcall(function() return game:GetService("CoreGui") end)
+        if okCgW and typeof(cgResW) == "Instance" then
+            uiParent = cgResW
+        end
+    end
+    local cleanParents = {}
+    if uiParent then table.insert(cleanParents, uiParent) end
+    if PlayerGui and PlayerGui ~= uiParent then table.insert(cleanParents, PlayerGui) end
+    for _, parent in ipairs(cleanParents) do
+        local okCh, kids = pcall(function() return parent:GetChildren() end)
+        if okCh and type(kids) == "table" then
+            for _, ch in ipairs(kids) do
+                if ch.Name == "Aether" or ch:GetAttribute("AetherUI") then
+                    for _, inner in ipairs(ch:GetChildren()) do
+                        if inner.Name == "Shadow" or inner.Name == "DropdownSelect" then
+                            pcall(function() inner:Destroy() end)
+                        elseif inner.Name == "Popups" then
+                            for _, pop in ipairs(inner:GetChildren()) do
+                                if pop.Name == "DropdownSelect" then
+                                    pcall(function() pop:Destroy() end)
+                                end
                             end
                         end
                     end
@@ -35536,14 +36071,28 @@ do
         end
         if EnhanceEngine then
             EnhanceEngine.IsEnhancing = false
+            EnhanceEngine.BatchRunning = false
             EnhanceEngine.StopBatch = true
         end
+        if AccessoryEngine then
+            AccessoryEngine.IsRunning = false
+        end
+        if RuneEngine then
+            RuneEngine.IsAttaching = false
+        end
+        if TeleportEngine then
+            TeleportEngine.UnlockingAll = false
+        end
         if MiningEngine then
+            if MiningEngine.PartnerRock then
+                pcall(MiningEngine.SetRockLocalCollision, MiningEngine.PartnerRock, true)
+            end
             MiningEngine.ActiveSunkenCF = nil
             MiningEngine.DefenseSkyAnchorCF = nil
             MiningEngine.PartnerRock = nil
         end
         if RaidEngine then
+            RaidEngine.RaidShopBusy = false
             RaidEngine.MultiActGuildArrivedAt = nil
             RaidEngine.MultiActGuildPostResetAt = nil
             RaidEngine.MultiActForceExitDungeon = false
@@ -38925,7 +39474,7 @@ do
         if not snap.ok then return false, snap end
         local trig = tostring(Config.AutoRaidShopTrigger or "At 2 Free Refreshes (20 Clears)")
         if trig == "At 1 Free Refresh (10 Clears)" then
-            return snap.banked >= 1, snap
+            return snap.freeRefreshesReady >= 1, snap
         end
         -- Default: "At 2 Free Refreshes (20 Clears)" -> Banked == 1 AND Clears >= 10 (cap = 2 free refreshes)
         return snap.freeRefreshesReady >= 2, snap
@@ -38964,11 +39513,19 @@ do
         local part = npc:IsA("BasePart") and npc or npc:FindFirstChildWhichIsA("BasePart", true)
         if not part then return false end
         if (State.HRP.Position - part.Position).Magnitude <= 14 then return true end
-        -- Only relocate on Island 4 when not busy fighting/forging
-        if State.IsInRaid or State.IsAutoForging or State.CurrentMob ~= nil then return false end
+        -- Only relocate on Island 4 when not busy fighting/forging/mining/questing/resting
+        if State.IsInRaid or State.IsAutoForging or State.CurrentMob ~= nil
+            or Config.AutoMine or State.IsBuyingPotions or State.IsBuyingHealthPotions
+            or State.IsMovingToRaidPad or State.IsEnhancing or State.DrainingFullBag
+            or State.IsDepositingVault or State.IsAutoSellingMenu or State.IsDoingQuestNpc
+            or State.InAutoDefense or State.InDefenseRegen or State.IsMiningComet
+            or (type(RaidEngine.IsInDungeonRun) == "function" and RaidEngine.IsInDungeonRun())
+            or (type(RaidEngine.IsInActiveRun) == "function" and RaidEngine.IsInActiveRun()) then
+            return false
+        end
         local okMove = pcall(function()
-            if NavEngine and type(NavEngine.MoveTo) == "function" then
-                NavEngine.MoveTo(part.Position + Vector3.new(0, 3, 4), 10)
+            if NavEngine and type(NavEngine.NavigateTo) == "function" then
+                NavEngine.NavigateTo(CFrame.new(part.Position + Vector3.new(0, 3, 4)), true)
             else
                 State.HRP.CFrame = CFrame.new(part.Position + Vector3.new(0, 3, 4))
             end
@@ -39630,8 +40187,12 @@ do
         initDungeonMode = "Mine Only (Stay in Cave)"
         Config.DungeonMineRocksBeforeBoss = true
     elseif (Config.DungeonRunMode == "Mine & Complete Dungeon")
+        or (Config.DungeonRunMode == "Mine All Rocks & Complete Dungeon")
         or (Config.DungeonRunMode == "Mine Before Boss, Then Clear")
         or (Config.DungeonMineRocksBeforeBoss == true) then
+        if Config.DungeonRunMode == "Mine All Rocks & Complete Dungeon" then
+            Config.DungeonHardcoreMineAllRocks = true
+        end
         initDungeonMode = "Mine & Complete Dungeon"
         Config.DungeonMineRocksBeforeBoss = true
     else
@@ -39642,7 +40203,7 @@ do
 
     RaidEngine.DungeonRunModeDropdown = DungeonLeft:Dropdown({
         Title = "Dungeon Farm Mode",
-        Desc = "Complete Dungeon Normally · Mine & Complete Dungeon (uses timer/ore goal, sweeps Eclipse Rocks, then fights Boss) · Mine Only (Stay in Cave) (clears puzzles then mines forever — ignores timer & goals)",
+        Desc = "Complete Dungeon Normally · Mine & Complete Dungeon (uses timer/ore goal, auto-capped at 4:55 on Hardcore unless 'Mine All Rocks' is ON) · Mine Only (Stay in Cave) (clears puzzles then mines forever — ignores timer & goals)",
         List = { "Complete Dungeon Normally", "Mine & Complete Dungeon", "Mine Only (Stay in Cave)" },
         Value = initDungeonMode,
         Callback = function(val)
@@ -39674,8 +40235,8 @@ do
 
     DungeonLeft:Dropdown({
         Title = "Difficulty Tier",
-        Desc = "Auto picks your highest unlocked tier (Normal -> Epic -> Legendary -> Mythic)",
-        List = { "Auto (Highest Unlocked)", "1 - Normal", "2 - Epic", "3 - Legendary", "4 - Mythic" },
+        Desc = "Auto picks your highest unlocked tier (Normal -> Epic -> Legendary -> Mythic -> Hardcore). Hardcore auto-caps cave mining at 4:55.",
+        List = { "Auto (Highest Unlocked)", "1 - Normal", "2 - Epic", "3 - Legendary", "4 - Mythic", "5 - Hardcore" },
         Value = Config.DungeonTier or "Auto (Highest Unlocked)",
         Callback = function(val)
             Config.DungeonTier = tostring(val or "Auto (Highest Unlocked)")
@@ -39711,7 +40272,7 @@ do
 
     DungeonLeft:Toggle({
         Title = "Auto Advance Next Tier on Clear",
-        Desc = "Votes Next Tier on Victory (Normal -> Epic -> Legendary -> Mythic) via RaidService.Vote('Next')",
+        Desc = "Votes Next Tier on Victory (Normal -> Epic -> Legendary -> Mythic -> Hardcore) via RaidService.Vote('Next')",
         Value = Config.DungeonAutoNextTier == true,
         Callback = function(val) Config.DungeonAutoNextTier = val end
     })
@@ -39888,9 +40449,23 @@ do
         Callback = function(val) Config.DungeonMineRockFilter = tostring(val or "All (Eclipse Rock + Moon Stone)") end
     })
 
+    DungeonMining:Toggle({
+        Title = "Mine All Rocks [Hardcore + Mine & Complete Only]",
+        Desc = "Not recommended — skips Pre-Boss Mine Duration & the 4:55 Sandstorm cap to clear every standing rock first (much riskier on Hardcore!). ONLY applies to Hardcore + 'Mine & Complete Dungeon'.",
+        Value = Config.DungeonHardcoreMineAllRocks == true,
+        Callback = function(val)
+            Config.DungeonHardcoreMineAllRocks = (val == true)
+            RaidEngine.DungeonInitSnapshotSet = nil
+            if val then
+                RaidEngine.DungeonMineFinalSweep = false
+                if RaidEngine.DungeonFinalSweepSet then table.clear(RaidEngine.DungeonFinalSweepSet) end
+            end
+        end
+    })
+
     DungeonMining:Slider({
         Title = "Pre-Boss Mine Duration (min) [Mine & Complete Only]",
-        Desc = "ONLY applies to 'Mine & Complete Dungeon' (ignored in 'Mine Only (Stay in Cave)', which mines forever). Up to 180 min (3 hrs); 0 = disabled",
+        Desc = "ONLY applies to 'Mine & Complete Dungeon' (auto-capped to 4:55 on Hardcore unless 'Mine All Rocks' is ON; ignored in 'Mine Only'). Up to 180 min; 0 = disabled",
         Min = 0,
         Max = 180,
         Value = math.clamp(tonumber(Config.DungeonMineMaxMinutes) or 5.0, 0, 180),
@@ -42449,18 +43024,30 @@ do
     })
 end
 
-if Config.Theme and Config.Theme ~= "Halloween" and Library and Library.SetTheme then
+if Config.Theme and Config.Theme ~= "Default" and Library and Library.SetTheme then
     pcall(Library.SetTheme, Library, Config.Theme)
 end
+if Config.Fullbright then pcall(ApplyFullbright, true) end
+if Config.RemoveFog then pcall(MiscEngine.ApplyRemoveFog, true) end
+if Config.FpsBoost then pcall(MiscEngine.ApplyFpsBoost, true) end
 
 -- ===================================================================
 -- 15. NON-DESTRUCTIVE CLEANUP HANDLER
 -- ===================================================================
 _G.__TheForge_Cleanup = function()
+    if QuestEngine and type(QuestEngine.RestoreSavedTargets) == "function" then
+        pcall(QuestEngine.RestoreSavedTargets, nil)
+    end
     if Config.AutoSaveConfig ~= false then
         pcall(ConfigManager.Save)
     end
     ScriptRunning = false
+    if State.ApplyAntiAFK then
+        pcall(State.ApplyAntiAFK, false)
+    end
+    if ForgeEngine and type(ForgeEngine.RestorePourMinigameUI) == "function" then
+        pcall(ForgeEngine.RestorePourMinigameUI)
+    end
 
     -- Disconnect event connections
     pcall(function()
@@ -42487,7 +43074,29 @@ _G.__TheForge_Cleanup = function()
     end
     table.clear(OrigHooks)
     ForgeEngine.SuppressDialogueUntil = 0
+    if ForgeEngine._HammerRF and ForgeEngine._HammerOrigInvoke then
+        pcall(function() ForgeEngine._HammerRF.OnClientInvoke = ForgeEngine._HammerOrigInvoke end)
+    end
+    ForgeEngine._HammerRF = nil
+    ForgeEngine._HammerOrigInvoke = nil
     ForgeEngine._WrappedHammerInvoke = nil
+    if CraftEngine and type(CraftEngine.ReplicaConns) == "table" and #CraftEngine.ReplicaConns > 0 then
+        local toDisc = table.clone(CraftEngine.ReplicaConns)
+        table.clear(CraftEngine.ReplicaConns)
+        runAsGameThread(function()
+            for _, wConn in ipairs(toDisc) do
+                pcall(function()
+                    if type(wConn) == "table" and type(wConn.Disconnect) == "function" then
+                        wConn:Disconnect()
+                    elseif typeof(wConn) == "RBXScriptConnection" and wConn.Connected then
+                        wConn:Disconnect()
+                    elseif type(wConn) == "function" then
+                        wConn()
+                    end
+                end)
+            end
+        end, 1.5)
+    end
     if ForgeEngine.GolemMG then
         pcall(function() ForgeEngine.GolemMG.AutoPlay = false end)
     end
@@ -42568,14 +43177,28 @@ _G.__TheForge_Cleanup = function()
     State.InDefenseRegen = false
     State.InAirPotionDrink = false
     pcall(NavEngine.RestoreCharacterVisibility, true)
-    if State.PotionEngine then
-        State.PotionEngine.DrinkSkyAnchorCF = nil
+    if PotionEngine then
+        PotionEngine.CheckingOnStart = false
+        PotionEngine.DrinkSkyAnchorCF = nil
     end
     if EnhanceEngine then
         EnhanceEngine.IsEnhancing = false
+        EnhanceEngine.BatchRunning = false
         EnhanceEngine.StopBatch = true
     end
+    if AccessoryEngine then
+        AccessoryEngine.IsRunning = false
+    end
+    if RuneEngine then
+        RuneEngine.IsAttaching = false
+    end
+    if TeleportEngine then
+        TeleportEngine.UnlockingAll = false
+    end
     if MiningEngine then
+        if MiningEngine.PartnerRock then
+            pcall(MiningEngine.SetRockLocalCollision, MiningEngine.PartnerRock, true)
+        end
         MiningEngine.ActiveSunkenCF = nil
         MiningEngine.DefenseSkyAnchorCF = nil
         MiningEngine.PartnerRock = nil
@@ -42583,8 +43206,12 @@ _G.__TheForge_Cleanup = function()
     if NavEngine then
         NavEngine.IsGliding = false
         NavEngine.ActiveGlideId = (NavEngine.ActiveGlideId or 0) + 1
+        if type(NavEngine.StopNaturalWalk) == "function" then
+            pcall(NavEngine.StopNaturalWalk)
+        end
     end
     CombatEngine.SlideLoopActive = false
+    CombatEngine.FacingLockMob = nil
     CombatEngine.ClearStanceLock()
     CombatEngine.ReleaseBlockIfStuck()
     CombatEngine.ResetKillWatchdog()
@@ -42609,6 +43236,8 @@ _G.__TheForge_Cleanup = function()
     RaidEngine.MineYieldActive = false
     RaidEngine.ArenaLoadingUntil = 0
     RaidEngine.StrandedSince = nil
+    RaidEngine.StrandedAnchored = false
+    RaidEngine.RaidShopBusy = false
     RaidEngine.NoEnemySince = nil
     RaidEngine.LastBossArenaAt = nil
     RaidEngine.LastBossArenaPos = nil
@@ -42660,6 +43289,7 @@ _G.__TheForge_Cleanup = function()
     RaidEngine.DungeonSellConsecFails = 0
     RaidEngine.DungeonSellFailUntil = 0
     RaidEngine.DungeonMineStartAt = nil
+    RaidEngine.DungeonHardcoreStep9At = nil
     RaidEngine.DungeonRockTrack = nil
     RaidEngine.LastSafeDungeonFloorPos = nil
     if RaidEngine.DungeonAboveFail then table.clear(RaidEngine.DungeonAboveFail) end
@@ -42667,6 +43297,8 @@ _G.__TheForge_Cleanup = function()
     if RaidEngine.DungeonGroundFailCount then table.clear(RaidEngine.DungeonGroundFailCount) end
     if RaidEngine.DungeonPromptSkipUntil then table.clear(RaidEngine.DungeonPromptSkipUntil) end
     if RaidEngine.LionLastMove then table.clear(RaidEngine.LionLastMove) end
+    if RaidEngine.LionWrongTile then table.clear(RaidEngine.LionWrongTile) end
+    if RaidEngine.SkippedOrbs then table.clear(RaidEngine.SkippedOrbs) end
     RaidEngine.DungeonObjWindowUntil = 0
     RaidEngine.DungeonClearStartAt = nil
     RaidEngine.DungeonSuppressAttack = false
